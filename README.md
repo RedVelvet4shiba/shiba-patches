@@ -1,5 +1,5 @@
 # shiba-patches
-Source changes to LineageOS 18.1 for the Google Pixel 8 (shiba). There is a patch per project at patches/<project path>. Apply these from the root of a lineage-18.1 branch tree:
+Source changes to LineageOS 18.1 for the Google Pixel 8 (shiba). There is a patch per project at `patches/<project path>`. Apply these from the root of a lineage-18.1 branch tree:
 
 ```
 shiba-patches/shiba-patches/apply.sh .
