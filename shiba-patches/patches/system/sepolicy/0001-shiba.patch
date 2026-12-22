@@ -1,0 +1,1320 @@
+diff --git a/Android.mk b/Android.mk
+index 2245dff..63c9475 100644
+--- a/Android.mk
++++ b/Android.mk
+@@ -1450,10 +1450,11 @@ $(foreach _tuple,$(APEX_FILE_CONTEXTS_INFOS),\
+   )
+ 
+ file_contexts.local.tmp := $(intermediates)/file_contexts.local.tmp
++$(file_contexts.local.tmp): PRIVATE_ADDITIONAL_M4DEFS := $(LOCAL_ADDITIONAL_M4DEFS)
+ $(file_contexts.local.tmp): PRIVATE_FC_FILES := $(local_fc_files)
+ $(file_contexts.local.tmp): $(local_fc_files) $(M4)
+ 	@mkdir -p $(dir $@)
+-	$(hide) $(M4) --fatal-warnings -s $(PRIVATE_FC_FILES) > $@
++	$(hide) $(M4) --fatal-warnings -s $(PRIVATE_ADDITIONAL_M4DEFS) $(PRIVATE_FC_FILES) > $@
+ 
+ device_fc_files := $(call build_vendor_policy, file_contexts)
+ 
+diff --git a/private/access_vectors b/private/access_vectors
+index 4144be8..0ffb7ec 100644
+--- a/private/access_vectors
++++ b/private/access_vectors
+@@ -138,6 +138,9 @@ common cap2
+ 	wake_alarm
+ 	block_suspend
+ 	audit_read
++	perfmon
++	checkpoint_restore
++	bpf
+ }
+ 
+ #
+@@ -181,6 +184,16 @@ inherits file
+ 	entrypoint
+ }
+ 
++class anon_inode
++inherits file
++
++class memfd_file
++inherits file
++{
++	execute_no_trans
++	entrypoint
++}
++
+ class lnk_file
+ inherits file
+ 
+@@ -370,6 +383,11 @@ class system
+ 	syslog_console
+ 	module_request
+ 	module_load
++	firmware_load
++	kexec_image_load
++	kexec_initramfs_load
++	policy_load
++	x509_certificate_load
+ }
+ 
+ #
+@@ -391,6 +409,8 @@ inherits socket
+ 	nlmsg_read
+ 	nlmsg_write
+ 	nlmsg_readpriv
++	nlmsg_getneigh
++	nlmsg
+ }
+ 
+ class netlink_tcpdiag_socket
+@@ -398,6 +418,7 @@ inherits socket
+ {
+ 	nlmsg_read
+ 	nlmsg_write
++	nlmsg
+ }
+ 
+ class netlink_nflog_socket
+@@ -408,6 +429,7 @@ inherits socket
+ {
+ 	nlmsg_read
+ 	nlmsg_write
++	nlmsg
+ }
+ 
+ class netlink_selinux_socket
+@@ -421,6 +443,7 @@ inherits socket
+ 	nlmsg_relay
+ 	nlmsg_readpriv
+ 	nlmsg_tty_audit
++	nlmsg
+ }
+ 
+ class netlink_dnrt_socket
+@@ -659,6 +682,12 @@ inherits socket
+ class smc_socket
+ inherits socket
+ 
++class xdp_socket
++inherits socket
++
++class mctp_socket
++inherits socket
++
+ class bpf
+ {
+ 	map_create
+@@ -687,7 +716,7 @@ class hwservice_manager
+ 	list
+ }
+ 
+-class keystore_key
++class keystore_key # No longer used
+ {
+ 	get_state
+ 	get
+@@ -710,6 +739,52 @@ class keystore_key
+ 	gen_unique_id
+ }
+ 
++class keystore2
++{
++	add_auth
++	change_password
++	change_user
++	clear_ns
++	clear_uid
++	delete_all_keys
++	early_boot_ended
++	get_attestation_key
++	get_auth_token
++	get_last_auth_time
++	get_state # No longer used
++	list
++	lock
++	pull_metrics
++	report_off_body # No longer used
++	reset
++	unlock
++}
++
++class keystore2_key
++{
++	convert_storage_key_to_ephemeral
++	delete
++	gen_unique_id
++	get_info
++	grant
++	manage_blob
++	rebind
++	req_forced_op
++	update
++	use
++	use_dev_id
++}
++
++class diced
++{
++	demote
++	demote_self
++	derive
++	get_attestation_chain
++	use_seal
++	use_sign
++}
++
+ class drmservice {
+ 	consumeRights
+ 	setPlaybackStatus
+@@ -721,9 +796,6 @@ class drmservice {
+ 	pread
+ }
+ 
+-class xdp_socket
+-inherits socket
+-
+ class perf_event
+ {
+ 	open
+@@ -739,3 +811,21 @@ class lockdown
+ 	integrity
+ 	confidentiality
+ }
++
++class io_uring
++{
++	override_creds
++	sqpoll
++	cmd
++	allowed
++}
++
++class user_namespace
++{
++	create
++}
++
++class tee_service
++{
++	use
++}
+diff --git a/private/binderservicedomain.te b/private/binderservicedomain.te
+index 0891ee5..cf625a5 100644
+--- a/private/binderservicedomain.te
++++ b/private/binderservicedomain.te
+@@ -4,7 +4,8 @@
+ allow binderservicedomain { dumpstate incidentd }:fd use;
+ allow binderservicedomain { dumpstate incidentd }:unix_stream_socket { read write getopt getattr };
+ allow binderservicedomain { dumpstate incidentd }:fifo_file  { getattr write };
+-allow binderservicedomain shell_data_file:file { getattr write };
++allow binderservicedomain shell_data_file:file getattr;
++allow { binderservicedomain ifdef(`shiba_policy', `-logd') } shell_data_file:file write;
+ 
+ # Allow dumpsys to work from adb shell or the serial console
+ allow binderservicedomain devpts:chr_file rw_file_perms;
+diff --git a/private/domain.te b/private/domain.te
+index 7116dad..28c2e37 100644
+--- a/private/domain.te
++++ b/private/domain.te
+@@ -86,7 +86,8 @@ not_compatible_property(`
+     get_prop(domain, vendor_default_prop)
+ ')
+ compatible_property_only(`
+-    get_prop({coredomain appdomain shell}, core_property_type)
++    get_prop({coredomain shell}, core_property_type)
++    get_prop(appdomain, { core_property_type ifdef(`shiba_policy', `-default_prop') })
+     get_prop({coredomain appdomain shell}, exported_dalvik_prop)
+     get_prop({coredomain appdomain shell}, exported_ffs_prop)
+     get_prop({coredomain appdomain shell}, exported_system_radio_prop)
+diff --git a/private/file.te b/private/file.te
+index 4492002..40cc247 100644
+--- a/private/file.te
++++ b/private/file.te
+@@ -26,3 +26,6 @@ type ota_image_data_file, file_type, data_file_type, core_data_file_type;
+ 
+ # /data/misc/emergencynumberdb
+ type emergency_data_file, file_type, data_file_type, core_data_file_type;
++
++type system_dlkm_file, file_type;
++ifdef(`shiba_policy', `typeattribute system_dlkm_file system_dlkm_file_type;')
+diff --git a/private/file_contexts b/private/file_contexts
+index 9620b75..055844a 100644
+--- a/private/file_contexts
++++ b/private/file_contexts
+@@ -26,6 +26,7 @@
+ /config             u:object_r:rootfs:s0
+ /data_mirror        u:object_r:mirror_data_file:s0
+ /debug_ramdisk      u:object_r:tmpfs:s0
++ifdef(`shiba_policy', `/second_stage_resources u:object_r:tmpfs:s0')
+ /mnt                u:object_r:tmpfs:s0
+ /postinstall        u:object_r:postinstall_mnt_dir:s0
+ /postinstall/apex   u:object_r:postinstall_apex_mnt_dir:s0
+@@ -100,6 +101,10 @@
+ /dev/hwbinder		u:object_r:hwbinder_device:s0
+ /dev/input(/.*)?	u:object_r:input_device:s0
+ /dev/iio:device[0-9]+   u:object_r:iio_device:s0
++ifdef(`shiba_policy', `
++/dev/dma_heap                   u:object_r:dmabuf_heap_device:s0
++/dev/dma_heap/system(-uncached)? u:object_r:dmabuf_system_heap_device:s0
++')
+ /dev/ion		u:object_r:ion_device:s0
+ /dev/keychord   u:object_r:keychord_device:s0
+ /dev/loop-control	u:object_r:loop_control_device:s0
+@@ -238,6 +243,10 @@
+ /system/bin/netutils-wrapper-1\.0    u:object_r:netutils_wrapper_exec:s0
+ /system/bin/vold	u:object_r:vold_exec:s0
+ /system/bin/netd	u:object_r:netd_exec:s0
++ifdef(`shiba_policy', `
++/system/bin/hw/wpa_supplicant   u:object_r:shiba_supplicant_exec:s0
++/data/misc/wifi/shiba(/.*)?    u:object_r:shiba_supplicant_data_file:s0
++')
+ /system/bin/wificond	u:object_r:wificond_exec:s0
+ /system/bin/audioserver	u:object_r:audioserver_exec:s0
+ /system/bin/mediadrmserver	u:object_r:mediadrmserver_exec:s0
+@@ -338,6 +347,22 @@
+ /system/bin/stats                u:object_r:stats_exec:s0
+ /system/bin/statsd               u:object_r:statsd_exec:s0
+ /system/bin/bpfloader            u:object_r:bpfloader_exec:s0
++ifdef(`shiba_policy', `/system/bin/hw/shiba_health    u:object_r:healthd_exec:s0')
++ifdef(`shiba_policy', `/system/bin/shiba_bootctl       u:object_r:shiba_bootctl_exec:s0')
++ifdef(`shiba_policy', `/system/bin/shiba_keymint       u:object_r:shiba_keymint_exec:s0')
++ifdef(`shiba_policy', `/system/bin/hw/shiba_sensors   u:object_r:shiba_sensors_exec:s0')
++ifdef(`shiba_policy', `/system/bin/hw/shiba_fingerprint   u:object_r:shiba_fingerprint_exec:s0')
++ifdef(`shiba_policy', `/system/bin/hw/shiba_camera       u:object_r:shiba_camera_exec:s0')
++ifdef(`shiba_policy', `/system/bin/hw/shiba_allocator    u:object_r:shiba_allocator_exec:s0')
++ifdef(`shiba_policy', `/system/bin/hw/shiba_codec2       u:object_r:shiba_codec2_exec:s0')
++ifdef(`shiba_policy', `/system/bin/hw/shiba_c2_launcher  u:object_r:shiba_c2_launcher_exec:s0')
++ifdef(`shiba_policy', `/system/bin/hw/shiba_drm          u:object_r:shiba_drm_exec:s0')
++ifdef(`shiba_policy', `/system/bin/hw/shiba_radio        u:object_r:shiba_radio_exec:s0')
++ifdef(`shiba_policy', `/system/bin/hw/shiba_thermal   u:object_r:shiba_thermal_exec:s0')
++ifdef(`shiba_policy', `/system/bin/hw/shiba_powerstats   u:object_r:shiba_powerstats_exec:s0')
++ifdef(`shiba_policy', `/system/bin/hw/shiba_nfc          u:object_r:shiba_nfc_exec:s0')
++ifdef(`shiba_policy', `/system/bin/hw/shiba_bluetooth   u:object_r:shiba_bluetooth_exec:s0')
++ifdef(`shiba_policy', `/system/bin/hw/shiba_audio     u:object_r:shiba_audio_exec:s0')
+ /system/bin/wait_for_keymaster   u:object_r:wait_for_keymaster_exec:s0
+ /system/bin/watchdogd            u:object_r:watchdogd_exec:s0
+ /system/bin/apexd                u:object_r:apexd_exec:s0
+@@ -736,3 +761,7 @@
+ #############################
+ # mount point for read-write product partitions
+ /mnt/product(/.*)?          u:object_r:mnt_product_file:s0
++
++/system_dlkm(/.*)?        u:object_r:system_dlkm_file:s0
++/vendor_dlkm(/.*)?        u:object_r:vendor_file:s0
++/vendor_dlkm/etc(/.*)?    u:object_r:vendor_configs_file:s0
+diff --git a/private/gatekeeperd.te b/private/gatekeeperd.te
+index 5e4d0a2..090c66a 100644
+--- a/private/gatekeeperd.te
++++ b/private/gatekeeperd.te
+@@ -1,3 +1,10 @@
+ typeattribute gatekeeperd coredomain;
+ 
+ init_daemon_domain(gatekeeperd)
++
++ifdef(`shiba_policy', `
++type hal_gatekeeper_service, service_manager_type, hal_service_type;
++allow hal_gatekeeper_client hal_gatekeeper_service:service_manager find;
++add_service(hal_gatekeeper_server, hal_gatekeeper_service)
++binder_call(hal_gatekeeper_server, servicemanager)
++')
+diff --git a/private/gsid.te b/private/gsid.te
+index 3ff9d67..df6c4bc 100644
+--- a/private/gsid.te
++++ b/private/gsid.te
+@@ -144,8 +144,13 @@ neverallow {
+     -fastbootd
+     -recovery
+     -vold
++    ifdef(`shiba_policy', `-tee -hal_bootctl_server')
+ } gsi_metadata_file:dir *;
+ 
++ifdef(`shiba_policy', `
++  neverallow { tee hal_bootctl_server } gsi_metadata_file:dir ~search;
++')
++
+ neverallow {
+     domain
+     -init
+diff --git a/private/hwservice_contexts b/private/hwservice_contexts
+index c45b0ef..852696c 100644
+--- a/private/hwservice_contexts
++++ b/private/hwservice_contexts
+@@ -52,9 +52,9 @@ android.hardware.nfc::INfc                                      u:object_r:hal_n
+ android.hardware.oemlock::IOemLock                              u:object_r:hal_oemlock_hwservice:s0
+ android.hardware.power::IPower                                  u:object_r:hal_power_hwservice:s0
+ android.hardware.power.stats::IPowerStats                       u:object_r:hal_power_stats_hwservice:s0
+-android.hardware.radio.config::IRadioConfig                     u:object_r:hal_telephony_hwservice:s0
++android.hardware.radio.config::IRadioConfig                     u:object_r:shiba_radio_hwservice:s0
+ android.hardware.radio.deprecated::IOemHook                     u:object_r:hal_telephony_hwservice:s0
+-android.hardware.radio::IRadio                                  u:object_r:hal_telephony_hwservice:s0
++android.hardware.radio::IRadio                                  u:object_r:shiba_radio_hwservice:s0
+ android.hardware.radio::ISap                                    u:object_r:hal_telephony_hwservice:s0
+ android.hardware.renderscript::IDevice                          u:object_r:hal_renderscript_hwservice:s0
+ android.hardware.secure_element::ISecureElement                 u:object_r:hal_secure_element_hwservice:s0
+diff --git a/private/init.te b/private/init.te
+index b0e7f80..d9c0d0b 100644
+--- a/private/init.te
++++ b/private/init.te
+@@ -2,6 +2,9 @@ typeattribute init coredomain;
+ 
+ tmpfs_domain(init)
+ 
++# Relabel /dev/loop-control created during first stage init.
++allow init loop_control_device:chr_file relabelto;
++
+ # Transitions to seclabel processes in init.rc
+ domain_trans(init, rootfs, healthd)
+ domain_trans(init, rootfs, slideshow)
+diff --git a/private/keystore.te b/private/keystore.te
+index 81b6dfb..bdd1785 100644
+--- a/private/keystore.te
++++ b/private/keystore.te
+@@ -16,3 +16,30 @@ get_prop(keystore, device_logging_prop)
+ 
+ # Allow keystore to write to statsd.
+ unix_socket_send(keystore, statsdw, statsd)
++
++ifdef(`shiba_policy', `
++recovery_only(`attribute hal_keymint;')
++attribute hal_keymint_server;
++attribute hal_keymint_client;
++allow hal_keymint_server tee_device:chr_file { read write open ioctl };
++hal_client_domain(keystore, hal_keymint)
++type shiba_keymint, domain, coredomain;
++type shiba_keymint_exec, exec_type, file_type, system_file_type;
++init_daemon_domain(shiba_keymint)
++hal_server_domain(shiba_keymint, hal_keymaster)
++hal_client_domain(shiba_keymint, hal_keymint)
++binder_use(shiba_keymint)
++hwbinder_use(shiba_keymint)
++binder_call(hal_keymint_client, hal_keymint_server)
++type hal_sharedsecret_service, service_manager_type, hal_service_type;
++allow hal_keymint_client hal_sharedsecret_service:service_manager find;
++type hal_secureclock_service, service_manager_type, hal_service_type;
++allow hal_keymint_client hal_secureclock_service:service_manager find;
++type hal_remotelyprovisionedcomponent_service, service_manager_type, hal_service_type;
++allow hal_keymint_client hal_remotelyprovisionedcomponent_service:service_manager find;
++add_service(hal_keymint_server, hal_remotelyprovisionedcomponent_service)
++type hal_keymint_service, service_manager_type, hal_service_type;
++allow hal_keymint_client hal_keymint_service:service_manager find;
++add_service(hal_keymint_server, hal_keymint_service)
++binder_call(hal_keymint_server, servicemanager)
++')
+diff --git a/private/linkerconfig.te b/private/linkerconfig.te
+index 414b39f..5ed4a7e 100644
+--- a/private/linkerconfig.te
++++ b/private/linkerconfig.te
+@@ -17,3 +17,7 @@ allow linkerconfig devpts:chr_file { read write };
+ allow linkerconfig apex_mnt_dir:dir r_dir_perms;
+ 
+ neverallow { domain -init -linkerconfig } linkerconfig_exec:file no_x_file_perms;
++
++ifdef(`shiba_policy', `
++allow linkerconfig { vendor_file same_process_hal_file }:dir r_dir_perms;
++')
+diff --git a/private/llkd.te b/private/llkd.te
+index f218dec..9eaa636 100644
+--- a/private/llkd.te
++++ b/private/llkd.te
+@@ -23,6 +23,7 @@ userdebug_or_eng(`
+   allow llkd {
+     domain
+     -apexd
++    -appdomain
+     -kernel
+     -keystore
+     -init
+diff --git a/private/recovery.te b/private/recovery.te
+index 2a7fdc7..4dc16cd 100644
+--- a/private/recovery.te
++++ b/private/recovery.te
+@@ -1 +1,3 @@
+ typeattribute recovery coredomain;
++
++ifdef(`shiba_policy', `allow recovery devpts:chr_file rw_file_perms;')
+diff --git a/private/security_classes b/private/security_classes
+index 04ed814..2ee3b4e 100644
+--- a/private/security_classes
++++ b/private/security_classes
+@@ -15,7 +15,9 @@ class capability
+ # file-related classes
+ class filesystem
+ class file
++class anon_inode
+ class dir
++class memfd_file
+ class fd
+ class lnk_file
+ class chr_file
+@@ -132,18 +134,22 @@ class vsock_socket
+ class kcm_socket
+ class qipcrtr_socket
+ class smc_socket
++class xdp_socket
++class mctp_socket
+ 
+ class process2
+ 
+ class bpf
+ 
+-class xdp_socket
+-
+ class perf_event
+ 
++class io_uring
++
+ # Introduced in https://github.com/torvalds/linux/commit/59438b46471ae6cdfb761afc8c9beaf1e428a331
+ class lockdown
+ 
++class user_namespace
++
+ # Property service
+ class property_service          # userspace
+ 
+@@ -153,8 +159,20 @@ class service_manager           # userspace
+ # hardware service manager      # userspace
+ class hwservice_manager
+ 
+-# Keystore Key
++# Legacy Keystore key permissions
+ class keystore_key              # userspace
+ 
++# Keystore 2.0 permissions
++class keystore2                 # userspace
++
++# Keystore 2.0 key permissions
++class keystore2_key             # userspace
++
++# Diced permissions
++class diced                     # userspace
++
+ class drmservice                # userspace
+ # FLASK
++
++# Permissions for VMs to access SMC services
++class tee_service            		# userspace
+diff --git a/private/service_contexts b/private/service_contexts
+index 5c6f1a4..80100cb 100644
+--- a/private/service_contexts
++++ b/private/service_contexts
+@@ -1,3 +1,72 @@
++ifdef(`shiba_policy', `
++android.hardware.graphics.allocator.IAllocator/default               u:object_r:hal_graphics_allocator_service:s0
++android.hardware.graphics.composer3.IComposer/default                u:object_r:hal_graphics_composer_service:s0
++android.hardware.gatekeeper.IGatekeeper/default                      u:object_r:hal_gatekeeper_service:s0
++android.hardware.security.keymint.IKeyMintDevice/default             u:object_r:hal_keymint_service:s0
++android.hardware.security.keymint.IRemotelyProvisionedComponent/default u:object_r:hal_remotelyprovisionedcomponent_service:s0
++android.hardware.security.secureclock.ISecureClock/default             u:object_r:hal_secureclock_service:s0
++android.hardware.security.sharedsecret.ISharedSecret/default             u:object_r:hal_sharedsecret_service:s0
++android.hardware.security.timestamp.ITimeStamper/default             u:object_r:shiba_timestamp_service:s0
++android.system.suspend.ISystemSuspend/default                       u:object_r:hal_system_suspend_service:s0
++android.frameworks.sensorservice.ISensorManager/default             u:object_r:shiba_sensor_service:s0
++android.frameworks.stats.IStats/default                             u:object_r:shiba_stats_service:s0
++android.system.vold.IVold/default                                   u:object_r:shiba_vold_service:s0
++android.hardware.weaver.IWeaver/default                              u:object_r:hal_weaver_service:s0
++android.hardware.audio.core.IConfig/default                       u:object_r:hal_audio_service:s0
++android.hardware.audio.core.IModule/default                       u:object_r:hal_audio_service:s0
++android.hardware.audio.core.IModule/bluetooth                     u:object_r:hal_audio_service:s0
++android.hardware.audio.core.IModule/r_submix                      u:object_r:hal_audio_service:s0
++android.hardware.audio.effect.IFactory/default                    u:object_r:hal_audio_service:s0
++android.hardware.bluetooth.audio.IBluetoothAudioProviderFactory/default u:object_r:hal_audio_service:s0
++android.hardware.cas.IMediaCasService/default                    u:object_r:hal_cas_service:s0
++android.hardware.biometrics.face.IFace/default                   u:object_r:hal_face_service:s0
++android.hardware.wifi.IWifi/default                              u:object_r:hal_wifi_service:s0
++android.hardware.camera.provider.ICameraProvider/internal/0       u:object_r:hal_camera_service:s0
++android.hardware.soundtrigger3.ISoundTriggerHw/default            u:object_r:hal_audio_service:s0
++android.hardware.authsecret.IAuthSecret/default                   u:object_r:hal_authsecret_service:s0
++android.hardware.biometrics.fingerprint.IFingerprint/default      u:object_r:hal_fingerprint_service:s0
++android.hardware.bluetooth.IBluetoothHci/default                  u:object_r:hal_bluetooth_service:s0
++android.hardware.bluetooth.finder.IBluetoothFinder/default        u:object_r:hal_bluetooth_service:s0
++android.hardware.bluetooth.lmp_event.IBluetoothLmpEvent/default   u:object_r:hal_bluetooth_service:s0
++android.hardware.bluetooth.ranging.IBluetoothChannelSounding/default u:object_r:hal_bluetooth_service:s0
++android.hardware.boot.IBootControl/default                        u:object_r:hal_bootctl_service:s0
++android.hardware.contexthub.IContextHub/default                   u:object_r:hal_contexthub_service:s0
++android.hardware.drm.IDrmFactory/clearkey                         u:object_r:hal_drm_service:s0
++android.hardware.dumpstate.IDumpstateDevice/default               u:object_r:hal_dumpstate_service:s0
++android.hardware.gnss.IGnss/default                               u:object_r:hal_gnss_service:s0
++android.hardware.health.IHealth/default                           u:object_r:hal_health_service:s0
++android.hardware.health.storage.IStorage/default                  u:object_r:hal_health_storage_service:s0
++android.hardware.media.c2.IComponentStore/default                 u:object_r:hal_codec2_service:s0
++android.hardware.media.c2.IComponentStore/default1                u:object_r:hal_codec2_service:s0
++android.hardware.memtrack.IMemtrack/default                       u:object_r:hal_memtrack_service:s0
++android.hardware.nfc.INfc/default                                 u:object_r:hal_nfc_service:s0
++android.hardware.oemlock.IOemLock/default                         u:object_r:hal_oemlock_service:s0
++android.hardware.power.stats.IPowerStats/default                  u:object_r:hal_power_stats_service:s0
++android.hardware.radio.config.IRadioConfig/default                u:object_r:hal_radio_service:s0
++android.hardware.radio.data.IRadioData/slot1                      u:object_r:hal_radio_service:s0
++android.hardware.radio.data.IRadioData/slot2                      u:object_r:hal_radio_service:s0
++android.hardware.radio.messaging.IRadioMessaging/slot1            u:object_r:hal_radio_service:s0
++android.hardware.radio.messaging.IRadioMessaging/slot2            u:object_r:hal_radio_service:s0
++android.hardware.radio.modem.IRadioModem/slot1                    u:object_r:hal_radio_service:s0
++android.hardware.radio.modem.IRadioModem/slot2                    u:object_r:hal_radio_service:s0
++android.hardware.radio.network.IRadioNetwork/slot1                u:object_r:hal_radio_service:s0
++android.hardware.radio.network.IRadioNetwork/slot2                u:object_r:hal_radio_service:s0
++android.hardware.radio.sap.ISap/slot1                             u:object_r:hal_radio_service:s0
++android.hardware.radio.sap.ISap/slot2                             u:object_r:hal_radio_service:s0
++android.hardware.radio.sim.IRadioSim/slot1                        u:object_r:hal_radio_service:s0
++android.hardware.radio.sim.IRadioSim/slot2                        u:object_r:hal_radio_service:s0
++android.hardware.radio.voice.IRadioVoice/slot1                    u:object_r:hal_radio_service:s0
++android.hardware.radio.voice.IRadioVoice/slot2                    u:object_r:hal_radio_service:s0
++android.hardware.secure_element.ISecureElement/SIM1             u:object_r:hal_secure_element_service:s0
++android.hardware.secure_element.ISecureElement/SIM2             u:object_r:hal_secure_element_service:s0
++android.hardware.secure_element.ISecureElement/eSE1             u:object_r:hal_secure_element_service:s0
++android.hardware.sensors.ISensors/default                         u:object_r:hal_sensors_service:s0
++android.hardware.thermal.IThermal/default                         u:object_r:hal_thermal_service:s0
++android.hardware.usb.IUsb/default                                 u:object_r:hal_usb_service:s0
++android.hardware.usb.gadget.IUsbGadget/default                    u:object_r:hal_usb_gadget_service:s0
++android.hardware.wifi.hostapd.IHostapd/default                    u:object_r:hal_wifi_hostapd_service:s0
++android.hardware.wifi.supplicant.ISupplicant/default              u:object_r:hal_wifi_supplicant_service:s0
++')
+ android.hardware.identity.IIdentityCredentialStore/default           u:object_r:hal_identity_service:s0
+ android.hardware.light.ILights/default                               u:object_r:hal_light_service:s0
+ android.hardware.power.IPower/default                                u:object_r:hal_power_service:s0
+diff --git a/private/shiba_allocator.te b/private/shiba_allocator.te
+new file mode 100644
+index 0000000..c181f49
+--- /dev/null
++++ b/private/shiba_allocator.te
+@@ -0,0 +1,10 @@
++ifdef(`shiba_policy', `
++type shiba_allocator, domain, coredomain;
++type shiba_allocator_exec, exec_type, file_type, system_file_type;
++init_daemon_domain(shiba_allocator)
++hal_server_domain(shiba_allocator, hal_graphics_allocator)
++hal_client_domain(shiba_allocator, hal_graphics_allocator)
++binder_use(shiba_allocator)
++hwbinder_use(shiba_allocator)
++allow hal_graphics_allocator_client hal_graphics_allocator_server:fd use;
++')
+diff --git a/private/shiba_audio.te b/private/shiba_audio.te
+new file mode 100644
+index 0000000..db92844
+--- /dev/null
++++ b/private/shiba_audio.te
+@@ -0,0 +1,10 @@
++ifdef(`shiba_policy', `
++type shiba_audio, domain, coredomain;
++type shiba_audio_exec, exec_type, file_type, system_file_type;
++init_daemon_domain(shiba_audio)
++hal_server_domain(shiba_audio, hal_audio)
++hal_client_domain(shiba_audio, hal_audio)
++binder_use(shiba_audio)
++hwbinder_use(shiba_audio)
++allow shiba_audio hal_audio_server:fd use;
++')
+diff --git a/private/shiba_bluetooth.te b/private/shiba_bluetooth.te
+new file mode 100644
+index 0000000..7c1a3e2
+--- /dev/null
++++ b/private/shiba_bluetooth.te
+@@ -0,0 +1,9 @@
++ifdef(`shiba_policy', `
++type shiba_bluetooth, domain, coredomain;
++type shiba_bluetooth_exec, exec_type, file_type, system_file_type;
++init_daemon_domain(shiba_bluetooth)
++hal_server_domain(shiba_bluetooth, hal_bluetooth)
++hal_client_domain(shiba_bluetooth, hal_bluetooth)
++binder_use(shiba_bluetooth)
++hwbinder_use(shiba_bluetooth)
++')
+diff --git a/private/shiba_bootctl.te b/private/shiba_bootctl.te
+new file mode 100644
+index 0000000..0fb254e
+--- /dev/null
++++ b/private/shiba_bootctl.te
+@@ -0,0 +1,16 @@
++ifdef(`shiba_policy', `
++type shiba_bootctl, domain, coredomain;
++type shiba_bootctl_exec, exec_type, file_type, system_file_type;
++type devinfo_block_device, dev_type;
++
++init_daemon_domain(shiba_bootctl)
++hal_server_domain(shiba_bootctl, hal_bootctl)
++hwbinder_use(shiba_bootctl)
++
++allow shiba_bootctl proc_cmdline:file r_file_perms;
++allow shiba_bootctl sysfs_dt_firmware_android:dir search;
++allow shiba_bootctl sysfs_dt_firmware_android:file r_file_perms;
++allow shiba_bootctl block_device:dir search;
++allow shiba_bootctl boot_block_device:blk_file getattr;
++allow shiba_bootctl { devinfo_block_device misc_block_device }:blk_file rw_file_perms;
++')
+diff --git a/private/shiba_camera.te b/private/shiba_camera.te
+new file mode 100644
+index 0000000..ad9e798
+--- /dev/null
++++ b/private/shiba_camera.te
+@@ -0,0 +1,10 @@
++ifdef(`shiba_policy', `
++type shiba_camera, domain, coredomain;
++type shiba_camera_exec, exec_type, file_type, system_file_type;
++init_daemon_domain(shiba_camera)
++hal_server_domain(shiba_camera, hal_camera)
++hal_client_domain(shiba_camera, hal_camera)
++binder_use(shiba_camera)
++hwbinder_use(shiba_camera)
++allow shiba_camera hal_camera_server:fd use;
++')
+diff --git a/private/shiba_codec2.te b/private/shiba_codec2.te
+new file mode 100644
+index 0000000..7e862c7
+--- /dev/null
++++ b/private/shiba_codec2.te
+@@ -0,0 +1,14 @@
++ifdef(`shiba_policy', `
++type shiba_codec2, domain, coredomain;
++type shiba_codec2_exec, exec_type, file_type, system_file_type;
++type shiba_c2_launcher_exec, exec_type, file_type, system_file_type;
++init_daemon_domain(shiba_codec2)
++hal_server_domain(shiba_codec2, hal_codec2)
++hal_client_domain(shiba_codec2, hal_codec2)
++hal_client_domain(shiba_codec2, hal_graphics_allocator)
++binder_use(shiba_codec2)
++hwbinder_use(shiba_codec2)
++allow shiba_codec2 dmabuf_system_heap_device:chr_file r_file_perms;
++allow shiba_codec2 hal_codec2_server:fd use;
++allow hal_codec2_server shiba_codec2:fd use;
++')
+diff --git a/private/shiba_drm.te b/private/shiba_drm.te
+new file mode 100644
+index 0000000..e60e10b
+--- /dev/null
++++ b/private/shiba_drm.te
+@@ -0,0 +1,11 @@
++ifdef(`shiba_policy', `
++type shiba_drm, domain, coredomain;
++type shiba_drm_exec, exec_type, file_type, system_file_type;
++init_daemon_domain(shiba_drm)
++hal_server_domain(shiba_drm, hal_drm)
++hal_client_domain(shiba_drm, hal_drm)
++binder_use(shiba_drm)
++hwbinder_use(shiba_drm)
++allow shiba_drm hidl_memory_hwservice:hwservice_manager find;
++allow hal_drm_server shiba_drm:fd use;
++')
+diff --git a/private/shiba_fingerprint.te b/private/shiba_fingerprint.te
+new file mode 100644
+index 0000000..4fd4ad1
+--- /dev/null
++++ b/private/shiba_fingerprint.te
+@@ -0,0 +1,9 @@
++ifdef(`shiba_policy', `
++type shiba_fingerprint, domain, coredomain;
++type shiba_fingerprint_exec, exec_type, file_type, system_file_type;
++init_daemon_domain(shiba_fingerprint)
++hal_server_domain(shiba_fingerprint, hal_fingerprint)
++hal_client_domain(shiba_fingerprint, hal_fingerprint)
++binder_use(shiba_fingerprint)
++hwbinder_use(shiba_fingerprint)
++')
+diff --git a/private/shiba_graphics.te b/private/shiba_graphics.te
+new file mode 100644
+index 0000000..d1ec2db
+--- /dev/null
++++ b/private/shiba_graphics.te
+@@ -0,0 +1,17 @@
++ifdef(`shiba_policy', `
++type dmabuf_heap_device, dev_type, mlstrustedobject;
++type dmabuf_system_heap_device, dev_type, mlstrustedobject;
++
++allow domain dmabuf_heap_device:dir r_dir_perms;
++allow { hal_graphics_allocator hal_graphics_composer surfaceflinger } dmabuf_system_heap_device:chr_file r_file_perms;
++type hal_graphics_allocator_service, service_manager_type, hal_service_type;
++type hal_graphics_composer_service, service_manager_type, hal_service_type;
++
++allow { hal_graphics_allocator_client -appdomain } hal_graphics_allocator_service:service_manager find;
++allow { platform_app system_app priv_app gmscore_app mediaprovider permissioncontroller_app secure_element untrusted_app_all ephemeral_app radio nfc bluetooth network_stack } hal_graphics_allocator_service:service_manager find;
++allow hal_graphics_composer_client hal_graphics_composer_service:service_manager find;
++add_service(hal_graphics_allocator_server, hal_graphics_allocator_service)
++add_service(hal_graphics_composer_server, hal_graphics_composer_service)
++binder_call(hal_graphics_allocator_server, servicemanager)
++binder_call(hal_graphics_composer_server, servicemanager)
++')
+diff --git a/private/shiba_hal_services.te b/private/shiba_hal_services.te
+new file mode 100644
+index 0000000..19d6322
+--- /dev/null
++++ b/private/shiba_hal_services.te
+@@ -0,0 +1,118 @@
++ifdef(`shiba_policy', `
++type hal_audio_service, service_manager_type, hal_service_type;
++type hal_authsecret_service, service_manager_type, hal_service_type;
++type hal_bluetooth_service, service_manager_type, hal_service_type;
++typeattribute hal_fingerprint_service hal_service_type;
++type hal_bootctl_service, service_manager_type, hal_service_type;
++type hal_camera_service, service_manager_type, hal_service_type;
++type hal_cas_service, service_manager_type, hal_service_type;
++type hal_face_service, service_manager_type, hal_service_type;
++type hal_wifi_service, service_manager_type, hal_service_type;
++type hal_codec2_service, service_manager_type, hal_service_type;
++type hal_contexthub_service, service_manager_type, hal_service_type;
++type hal_drm_service, service_manager_type, hal_service_type;
++type hal_dumpstate_service, service_manager_type, hal_service_type;
++type hal_gnss_service, service_manager_type, hal_service_type;
++type hal_health_service, service_manager_type, hal_service_type;
++type hal_health_storage_service, service_manager_type, hal_service_type;
++type hal_memtrack_service, service_manager_type, hal_service_type;
++type hal_neuralnetworks_service, service_manager_type, hal_service_type;
++type hal_nfc_service, service_manager_type, hal_service_type;
++type hal_oemlock_service, service_manager_type, hal_service_type;
++type hal_power_stats_service, service_manager_type, hal_service_type;
++type hal_radio_service, service_manager_type, hal_service_type;
++type hal_secure_element_service, service_manager_type, hal_service_type;
++type hal_sensors_service, service_manager_type, hal_service_type;
++type hal_thermal_service, service_manager_type, hal_service_type;
++type hal_usb_service, service_manager_type, hal_service_type;
++type hal_usb_gadget_service, service_manager_type, hal_service_type;
++type hal_wifi_hostapd_service, service_manager_type, hal_service_type;
++type hal_wifi_supplicant_service, service_manager_type, hal_service_type;
++allow hal_audio_client hal_audio_service:service_manager find;
++add_service(hal_audio_server, hal_audio_service)
++binder_call(hal_audio_server, servicemanager)
++allow hal_authsecret_client hal_authsecret_service:service_manager find;
++add_service(hal_authsecret_server, hal_authsecret_service)
++binder_call(hal_authsecret_server, servicemanager)
++allow hal_bluetooth_client hal_bluetooth_service:service_manager find;
++add_service(hal_bluetooth_server, hal_bluetooth_service)
++binder_call(hal_bluetooth_server, servicemanager)
++allow hal_camera_client hal_camera_service:service_manager find;
++add_service(hal_camera_server, hal_camera_service)
++binder_call(hal_camera_server, servicemanager)
++allow { hal_cas_client -appdomain } hal_cas_service:service_manager find;
++add_service(hal_cas_server, hal_cas_service)
++binder_call(hal_cas_server, servicemanager)
++allow hal_face_client hal_face_service:service_manager find;
++add_service(hal_face_server, hal_face_service)
++binder_call(hal_face_server, servicemanager)
++allow hal_wifi_client hal_wifi_service:service_manager find;
++add_service(hal_wifi_server, hal_wifi_service)
++binder_call(hal_wifi_server, servicemanager)
++allow hal_bootctl_client hal_bootctl_service:service_manager find;
++add_service(hal_bootctl_server, hal_bootctl_service)
++binder_call(hal_bootctl_server, servicemanager)
++allow { hal_codec2_client -appdomain } hal_codec2_service:service_manager find;
++add_service(hal_codec2_server, hal_codec2_service)
++binder_call(hal_codec2_server, servicemanager)
++allow hal_contexthub_client hal_contexthub_service:service_manager find;
++add_service(hal_contexthub_server, hal_contexthub_service)
++binder_call(hal_contexthub_server, servicemanager)
++allow { hal_drm_client -appdomain } hal_drm_service:service_manager find;
++add_service(hal_drm_server, hal_drm_service)
++binder_call(hal_drm_server, servicemanager)
++allow hal_dumpstate_client hal_dumpstate_service:service_manager find;
++add_service(hal_dumpstate_server, hal_dumpstate_service)
++binder_call(hal_dumpstate_server, servicemanager)
++allow hal_fingerprint_client hal_fingerprint_service:service_manager find;
++add_service(hal_fingerprint_server, hal_fingerprint_service)
++binder_call(hal_fingerprint_server, servicemanager)
++allow hal_gnss_client hal_gnss_service:service_manager find;
++add_service(hal_gnss_server, hal_gnss_service)
++binder_call(hal_gnss_server, servicemanager)
++allow hal_health_client hal_health_service:service_manager find;
++add_service(hal_health_server, hal_health_service)
++binder_call(hal_health_server, servicemanager)
++allow hal_health_storage_client hal_health_storage_service:service_manager find;
++add_service(hal_health_storage_server, hal_health_storage_service)
++binder_call(hal_health_storage_server, servicemanager)
++allow hal_memtrack_client hal_memtrack_service:service_manager find;
++add_service(hal_memtrack_server, hal_memtrack_service)
++binder_call(hal_memtrack_server, servicemanager)
++allow { hal_neuralnetworks_client -appdomain } hal_neuralnetworks_service:service_manager find;
++add_service(hal_neuralnetworks_server, hal_neuralnetworks_service)
++binder_call(hal_neuralnetworks_server, servicemanager)
++allow hal_nfc_client hal_nfc_service:service_manager find;
++add_service(hal_nfc_server, hal_nfc_service)
++binder_call(hal_nfc_server, servicemanager)
++allow hal_oemlock_client hal_oemlock_service:service_manager find;
++add_service(hal_oemlock_server, hal_oemlock_service)
++binder_call(hal_oemlock_server, servicemanager)
++allow hal_power_stats_client hal_power_stats_service:service_manager find;
++add_service(hal_power_stats_server, hal_power_stats_service)
++binder_call(hal_power_stats_server, servicemanager)
++allow hal_telephony_client hal_radio_service:service_manager find;
++add_service(hal_telephony_server, hal_radio_service)
++binder_call(hal_telephony_server, servicemanager)
++allow hal_secure_element_client hal_secure_element_service:service_manager find;
++add_service(hal_secure_element_server, hal_secure_element_service)
++binder_call(hal_secure_element_server, servicemanager)
++allow hal_sensors_client hal_sensors_service:service_manager find;
++add_service(hal_sensors_server, hal_sensors_service)
++binder_call(hal_sensors_server, servicemanager)
++allow hal_thermal_client hal_thermal_service:service_manager find;
++add_service(hal_thermal_server, hal_thermal_service)
++binder_call(hal_thermal_server, servicemanager)
++allow hal_usb_client hal_usb_service:service_manager find;
++add_service(hal_usb_server, hal_usb_service)
++binder_call(hal_usb_server, servicemanager)
++allow hal_usb_gadget_client hal_usb_gadget_service:service_manager find;
++add_service(hal_usb_gadget_server, hal_usb_gadget_service)
++binder_call(hal_usb_gadget_server, servicemanager)
++allow hal_wifi_hostapd_client hal_wifi_hostapd_service:service_manager find;
++add_service(hal_wifi_hostapd_server, hal_wifi_hostapd_service)
++binder_call(hal_wifi_hostapd_server, servicemanager)
++allow hal_wifi_supplicant_client hal_wifi_supplicant_service:service_manager find;
++add_service(hal_wifi_supplicant_server, hal_wifi_supplicant_service)
++binder_call(hal_wifi_supplicant_server, servicemanager)
++')
+diff --git a/private/shiba_nfc.te b/private/shiba_nfc.te
+new file mode 100644
+index 0000000..8a7232c
+--- /dev/null
++++ b/private/shiba_nfc.te
+@@ -0,0 +1,9 @@
++ifdef(`shiba_policy', `
++type shiba_nfc, domain, coredomain;
++type shiba_nfc_exec, exec_type, file_type, system_file_type;
++init_daemon_domain(shiba_nfc)
++hal_server_domain(shiba_nfc, hal_nfc)
++hal_client_domain(shiba_nfc, hal_nfc)
++binder_use(shiba_nfc)
++hwbinder_use(shiba_nfc)
++')
+diff --git a/private/shiba_powerstats.te b/private/shiba_powerstats.te
+new file mode 100644
+index 0000000..9e91dc7
+--- /dev/null
++++ b/private/shiba_powerstats.te
+@@ -0,0 +1,9 @@
++ifdef(`shiba_policy', `
++type shiba_powerstats, domain, coredomain;
++type shiba_powerstats_exec, exec_type, file_type, system_file_type;
++init_daemon_domain(shiba_powerstats)
++hal_server_domain(shiba_powerstats, hal_power_stats)
++hal_client_domain(shiba_powerstats, hal_power_stats)
++binder_use(shiba_powerstats)
++hwbinder_use(shiba_powerstats)
++')
+diff --git a/private/shiba_radio.te b/private/shiba_radio.te
+new file mode 100644
+index 0000000..ee49526
+--- /dev/null
++++ b/private/shiba_radio.te
+@@ -0,0 +1,14 @@
++type shiba_radio_hwservice, hwservice_manager_type, protected_hwservice;
++
++ifdef(`shiba_policy', `
++type shiba_radio, domain, coredomain;
++type shiba_radio_exec, exec_type, file_type, system_file_type;
++init_daemon_domain(shiba_radio)
++hal_client_domain(shiba_radio, hal_telephony)
++binder_use(shiba_radio)
++hwbinder_use(shiba_radio)
++add_hwservice(shiba_radio, shiba_radio_hwservice)
++allow hal_telephony_client shiba_radio_hwservice:hwservice_manager find;
++binder_call(hal_telephony_client, shiba_radio)
++binder_call(shiba_radio, hal_telephony_client)
++')
+diff --git a/private/shiba_sensors.te b/private/shiba_sensors.te
+new file mode 100644
+index 0000000..8024cf8
+--- /dev/null
++++ b/private/shiba_sensors.te
+@@ -0,0 +1,12 @@
++ifdef(`shiba_policy', `
++type shiba_sensors, domain, coredomain;
++type shiba_sensors_exec, exec_type, file_type, system_file_type;
++init_daemon_domain(shiba_sensors)
++hal_server_domain(shiba_sensors, hal_sensors)
++hal_client_domain(shiba_sensors, hal_sensors)
++binder_use(shiba_sensors)
++hwbinder_use(shiba_sensors)
++binder_call(shiba_sensors, system_server)
++binder_call(hal_sensors_server, shiba_sensors)
++allow hal_sensors_server { shiba_sensors system_server }:fd use;
++')
+diff --git a/private/shiba_sensorservice.te b/private/shiba_sensorservice.te
+new file mode 100644
+index 0000000..7a3115f
+--- /dev/null
++++ b/private/shiba_sensorservice.te
+@@ -0,0 +1,4 @@
++ifdef(`shiba_policy', `
++type shiba_sensor_service, service_manager_type;
++add_service(system_server, shiba_sensor_service)
++')
+diff --git a/private/shiba_stats.te b/private/shiba_stats.te
+new file mode 100644
+index 0000000..c82946b
+--- /dev/null
++++ b/private/shiba_stats.te
+@@ -0,0 +1,4 @@
++ifdef(`shiba_policy', `
++type shiba_stats_service, service_manager_type;
++add_service(system_server, shiba_stats_service)
++')
+diff --git a/private/shiba_supplicant.te b/private/shiba_supplicant.te
+new file mode 100644
+index 0000000..9eab56e
+--- /dev/null
++++ b/private/shiba_supplicant.te
+@@ -0,0 +1,15 @@
++ifdef(`shiba_policy', `
++type shiba_supplicant, domain, coredomain;
++type shiba_supplicant_exec, exec_type, file_type, system_file_type;
++type shiba_supplicant_data_file, file_type, data_file_type, core_data_file_type;
++init_daemon_domain(shiba_supplicant)
++hal_server_domain(shiba_supplicant, hal_wifi_supplicant)
++net_domain(shiba_supplicant)
++hwbinder_use(shiba_supplicant)
++allow shiba_supplicant system_wifi_keystore_hwservice:hwservice_manager find;
++binder_call(shiba_supplicant, wifi_keystore_service_server)
++allow shiba_supplicant wifi_data_file:dir search;
++allow shiba_supplicant shiba_supplicant_data_file:dir create_dir_perms;
++allow shiba_supplicant shiba_supplicant_data_file:file create_file_perms;
++allow shiba_supplicant shiba_supplicant_data_file:sock_file create_file_perms;
++')
+diff --git a/private/shiba_thermal.te b/private/shiba_thermal.te
+new file mode 100644
+index 0000000..e2c6aa0
+--- /dev/null
++++ b/private/shiba_thermal.te
+@@ -0,0 +1,9 @@
++ifdef(`shiba_policy', `
++type shiba_thermal, domain, coredomain;
++type shiba_thermal_exec, exec_type, file_type, system_file_type;
++init_daemon_domain(shiba_thermal)
++hal_server_domain(shiba_thermal, hal_thermal)
++hal_client_domain(shiba_thermal, hal_thermal)
++binder_use(shiba_thermal)
++hwbinder_use(shiba_thermal)
++')
+diff --git a/private/shiba_timestamp.te b/private/shiba_timestamp.te
+new file mode 100644
+index 0000000..7550a04
+--- /dev/null
++++ b/private/shiba_timestamp.te
+@@ -0,0 +1,3 @@
++ifdef(`shiba_policy', `
++type shiba_timestamp_service, service_manager_type;
++')
+diff --git a/private/shiba_vold.te b/private/shiba_vold.te
+new file mode 100644
+index 0000000..f5d342a
+--- /dev/null
++++ b/private/shiba_vold.te
+@@ -0,0 +1,5 @@
++ifdef(`shiba_policy', `
++type shiba_vold_service, service_manager_type;
++add_service(vold, shiba_vold_service)
++binder_call(vold, tee)
++')
+diff --git a/private/system_server.te b/private/system_server.te
+index 3c1d192..af57b3a 100644
+--- a/private/system_server.te
++++ b/private/system_server.te
+@@ -1182,3 +1182,10 @@ neverallow { domain -init -system_server } socket_hook_prop:property_service set
+ # BINDER_GET_FROZEN_INFO is used by system_server to determine the state of a frozen binder
+ # interface
+ neverallowxperm { domain -system_server } binder_device:chr_file ioctl { BINDER_FREEZE BINDER_GET_FROZEN_INFO };
++
++ifdef(`shiba_policy', `
++type hal_weaver_service, service_manager_type, hal_service_type;
++allow hal_weaver_client hal_weaver_service:service_manager find;
++add_service(hal_weaver_server, hal_weaver_service)
++binder_call(hal_weaver_server, servicemanager)
++')
+diff --git a/private/system_suspend.te b/private/system_suspend.te
+index da85f65..80041cc 100644
+--- a/private/system_suspend.te
++++ b/private/system_suspend.te
+@@ -7,6 +7,12 @@ init_daemon_domain(system_suspend)
+ binder_use(system_suspend)
+ add_service(system_suspend, system_suspend_control_service)
+ 
++ifdef(`shiba_policy', `
++type hal_system_suspend_service, service_manager_type, hal_service_type;
++add_service(system_suspend, hal_system_suspend_service)
++allow { domain -coredomain -appdomain -vendor_init -hal_configstore_server } hal_system_suspend_service:service_manager find;
++')
++
+ # Access to /sys/power/{ wakeup_count, state } suspend interface.
+ allow system_suspend sysfs_power:file rw_file_perms;
+ 
+diff --git a/public/attributes b/public/attributes
+index 1efb95a..59cd5b4 100644
+--- a/public/attributes
++++ b/public/attributes
+@@ -146,6 +146,9 @@ attribute vendor_service;
+ # On change, update CHECK_SC_ASSERT_ATTRS
+ # definition in tools/checkfc.c.
+ attribute service_manager_type;
++ifdef(`shiba_policy', `attribute hal_service_type;
++attribute shiba_public_vendor_service;
++attribute system_dlkm_file_type;')
+ 
+ # All types used for services managed by hwservicemanager
+ attribute hwservice_manager_type;
+diff --git a/public/domain.te b/public/domain.te
+index a26aef3..e29e73e 100644
+--- a/public/domain.te
++++ b/public/domain.te
+@@ -635,7 +635,7 @@ neverallow vndservicemanager hwbinder_device:chr_file no_rw_file_perms;
+ # system services cant add vendor services
+ neverallow {
+   coredomain
+-} vendor_service:service_manager add;
++} { vendor_service ifdef(`shiba_policy', `shiba_public_vendor_service') }:service_manager add;
+ 
+ full_treble_only(`
+   # vendor services cant add system services
+@@ -646,6 +646,7 @@ full_treble_only(`
+   } {
+     service_manager_type
+     -vendor_service
++    ifdef(`shiba_policy', `-hal_service_type -shiba_public_vendor_service')
+   }:service_manager add;
+ ')
+ 
+@@ -741,6 +742,7 @@ full_treble_only(`
+     -tombstoned # linker to tombstoned
+     userdebug_or_eng(`-heapprofd')
+     userdebug_or_eng(`-traced_perf')
++    ifdef(`shiba_policy', `-traced')
+   });
+ ')
+ 
+@@ -950,6 +952,7 @@ full_treble_only(`
+         system_file_type
+         -system_lib_file
+         -system_linker_exec
++        ifdef(`shiba_policy', `-system_bootstrap_lib_file')
+         -crash_dump_exec
+         -iorap_prefetcherd_exec
+         -iorap_inode2filename_exec
+@@ -1043,6 +1046,7 @@ full_treble_only(`
+     -system_event_log_tags_file
+     -system_group_file
+     -system_lib_file
++    ifdef(`shiba_policy', `-system_bootstrap_lib_file')
+     with_asan(`-system_asan_options_file')
+     -system_linker_exec
+     -system_linker_config_file
+@@ -1053,6 +1057,16 @@ full_treble_only(`
+     -task_profiles_file
+     userdebug_or_eng(`-tcpdump_exec')
+   }:file *;
++
++  ifdef(`shiba_policy', `
++    neverallow {
++      domain
++      -appdomain
++      -coredomain
++      -vendor_executes_system_violators
++      -vendor_init
++    } system_bootstrap_lib_file:file ~{ read getattr map execute open };
++  ')
+ ')
+ 
+ # Only system_server should be able to send commands via the zygote socket
+@@ -1306,7 +1320,7 @@ neverallow {
+ # Enforce restrictions on kernel module origin.
+ # Do not allow kernel module loading except from system,
+ # vendor, and boot partitions.
+-neverallow * ~{ system_file_type vendor_file_type rootfs }:system module_load;
++neverallow * ~{ system_file_type vendor_file_type rootfs ifdef(`shiba_policy', `system_dlkm_file_type') }:system module_load;
+ 
+ # Only allow filesystem caps to be set at build time. Runtime changes
+ # to filesystem capabilities are not permitted.
+diff --git a/public/dumpstate.te b/public/dumpstate.te
+index 778a21a..66654cd 100644
+--- a/public/dumpstate.te
++++ b/public/dumpstate.te
+@@ -240,6 +240,7 @@ allow dumpstate overlayfs_file:dir r_dir_perms;
+ allow dumpstate {
+   service_manager_type
+   -apex_service
++  ifdef(`shiba_policy', `-hal_service_type')
+   -dumpstate_service
+   -gatekeeper_service
+   -virtual_touchpad_service
+diff --git a/public/hal_audio.te b/public/hal_audio.te
+index 5958f2c..b1f888c 100644
+--- a/public/hal_audio.te
++++ b/public/hal_audio.te
+@@ -6,7 +6,7 @@ hal_attribute_hwservice(hal_audio, hal_audio_hwservice)
+ 
+ allow hal_audio ion_device:chr_file r_file_perms;
+ 
+-r_dir_file(hal_audio, proc)
++r_dir_file({ hal_audio -coredomain }, proc)
+ r_dir_file(hal_audio, proc_asound)
+ allow hal_audio_server audio_device:dir r_dir_perms;
+ allow hal_audio_server audio_device:chr_file rw_file_perms;
+@@ -21,7 +21,7 @@ allow hal_audio dumpstate:fifo_file write;
+ allow hal_audio_server appdomain:fd use;
+ 
+ # allow hal audio to use vnbinder
+-vndbinder_use(hal_audio)
++vndbinder_use({ hal_audio -coredomain })
+ 
+ ###
+ ### neverallow rules
+diff --git a/public/hal_bluetooth.te b/public/hal_bluetooth.te
+index 97177ba..3d8f047 100644
+--- a/public/hal_bluetooth.te
++++ b/public/hal_bluetooth.te
+@@ -4,29 +4,31 @@ binder_call(hal_bluetooth_server, hal_bluetooth_client)
+ 
+ hal_attribute_hwservice(hal_bluetooth, hal_bluetooth_hwservice)
+ 
+-wakelock_use(hal_bluetooth);
++pushdef(`bluetooth_driver', `ifdef(`shiba_policy', `{ hal_bluetooth -coredomain }', `hal_bluetooth')')
++wakelock_use(bluetooth_driver);
+ 
+ # The HAL toggles rfkill to power the chip off/on.
+-allow hal_bluetooth self:global_capability_class_set net_admin;
++allow bluetooth_driver self:global_capability_class_set net_admin;
+ 
+ # bluetooth factory file accesses.
+-r_dir_file(hal_bluetooth, bluetooth_efs_file)
++r_dir_file(bluetooth_driver, bluetooth_efs_file)
+ 
+-allow hal_bluetooth { uhid_device hci_attach_dev }:chr_file rw_file_perms;
++allow bluetooth_driver { uhid_device hci_attach_dev }:chr_file rw_file_perms;
+ 
+ # sysfs access.
+-r_dir_file(hal_bluetooth, sysfs_type)
+-allow hal_bluetooth sysfs_bluetooth_writable:file rw_file_perms;
+-allow hal_bluetooth self:global_capability2_class_set wake_alarm;
++r_dir_file(bluetooth_driver, sysfs_type)
++allow bluetooth_driver sysfs_bluetooth_writable:file rw_file_perms;
++allow bluetooth_driver self:global_capability2_class_set wake_alarm;
+ 
+ # Allow write access to bluetooth-specific properties
+-set_prop(hal_bluetooth, bluetooth_a2dp_offload_prop)
+-set_prop(hal_bluetooth, bluetooth_audio_hal_prop)
+-set_prop(hal_bluetooth, bluetooth_prop)
+-set_prop(hal_bluetooth, exported_bluetooth_prop)
++set_prop(bluetooth_driver, bluetooth_a2dp_offload_prop)
++set_prop(bluetooth_driver, bluetooth_audio_hal_prop)
++set_prop(bluetooth_driver, bluetooth_prop)
++set_prop(bluetooth_driver, exported_bluetooth_prop)
+ 
+ # /proc access (bluesleep etc.).
+-allow hal_bluetooth proc_bluetooth_writable:file rw_file_perms;
++allow bluetooth_driver proc_bluetooth_writable:file rw_file_perms;
+ 
+ # allow to run with real-time scheduling policy
+-allow hal_bluetooth self:global_capability_class_set sys_nice;
++allow bluetooth_driver self:global_capability_class_set sys_nice;
++popdef(`bluetooth_driver')
+diff --git a/public/hal_drm.te b/public/hal_drm.te
+index 5987491..13e977d 100644
+--- a/public/hal_drm.te
++++ b/public/hal_drm.te
+@@ -30,9 +30,9 @@ allow hal_drm hal_allocator_server:fd use;
+ # Allow access to fds allocated by mediaserver
+ allow hal_drm mediaserver:fd use;
+ 
+-allow hal_drm sysfs:file r_file_perms;
++allow { hal_drm ifdef(`shiba_policy', `-coredomain') } sysfs:file r_file_perms;
+ 
+-allow hal_drm tee_device:chr_file rw_file_perms;
++allow { hal_drm ifdef(`shiba_policy', `-coredomain') } tee_device:chr_file rw_file_perms;
+ 
+ allow hal_drm_server { appdomain -isolated_app }:fd use;
+ 
+diff --git a/public/hal_face.te b/public/hal_face.te
+index b250586..7262b07 100644
+--- a/public/hal_face.te
++++ b/public/hal_face.te
+@@ -8,5 +8,5 @@ hal_attribute_hwservice(hal_face, hal_face_hwservice)
+ allow hal_face ion_device:chr_file r_file_perms;
+ 
+ # Allow read/write access to the face template directory.
+-allow hal_face face_vendor_data_file:file create_file_perms;
+-allow hal_face face_vendor_data_file:dir rw_dir_perms;
++allow { hal_face ifdef(`shiba_policy', `-coredomain') } face_vendor_data_file:file create_file_perms;
++allow { hal_face ifdef(`shiba_policy', `-coredomain') } face_vendor_data_file:dir rw_dir_perms;
+diff --git a/public/hal_fingerprint.te b/public/hal_fingerprint.te
+index b673e29..34fcbdc 100644
+--- a/public/hal_fingerprint.te
++++ b/public/hal_fingerprint.te
+@@ -7,10 +7,10 @@ hal_attribute_hwservice(hal_fingerprint, hal_fingerprint_hwservice)
+ # For memory allocation
+ allow hal_fingerprint ion_device:chr_file r_file_perms;
+ 
+-allow hal_fingerprint fingerprint_vendor_data_file:file { create_file_perms };
+-allow hal_fingerprint fingerprint_vendor_data_file:dir rw_dir_perms;
++allow { hal_fingerprint ifdef(`shiba_policy', `-coredomain') } fingerprint_vendor_data_file:file { create_file_perms };
++allow { hal_fingerprint ifdef(`shiba_policy', `-coredomain') } fingerprint_vendor_data_file:dir rw_dir_perms;
+ 
+ r_dir_file(hal_fingerprint, cgroup)
+-r_dir_file(hal_fingerprint, sysfs)
++r_dir_file({ hal_fingerprint ifdef(`shiba_policy', `-coredomain') }, sysfs)
+ 
+ 
+diff --git a/public/hal_keymaster.te b/public/hal_keymaster.te
+index 3e164ad..5fbe5d5 100644
+--- a/public/hal_keymaster.te
++++ b/public/hal_keymaster.te
+@@ -3,5 +3,5 @@ binder_call(hal_keymaster_client, hal_keymaster_server)
+ 
+ hal_attribute_hwservice(hal_keymaster, hal_keymaster_hwservice)
+ 
+-allow hal_keymaster tee_device:chr_file rw_file_perms;
+-allow hal_keymaster ion_device:chr_file r_file_perms;
++allow { hal_keymaster ifdef(`shiba_policy', `-coredomain') } tee_device:chr_file rw_file_perms;
++allow { hal_keymaster ifdef(`shiba_policy', `-coredomain') } ion_device:chr_file r_file_perms;
+diff --git a/public/hal_neverallows.te b/public/hal_neverallows.te
+index 4117878..37b8384 100644
+--- a/public/hal_neverallows.te
++++ b/public/hal_neverallows.te
+@@ -21,6 +21,7 @@ neverallow {
+   -hal_automotive_socket_exemption
+   -hal_can_controller_server
+   -hal_tetheroffload_server
++  ifdef(`shiba_policy', `-hal_tv_tuner_server')
+   -hal_wifi_server
+   -hal_wifi_hostapd_server
+   -hal_wifi_supplicant_server
+diff --git a/public/hal_wifi_supplicant.te b/public/hal_wifi_supplicant.te
+index 6004c33..94a3233 100644
+--- a/public/hal_wifi_supplicant.te
++++ b/public/hal_wifi_supplicant.te
+@@ -7,7 +7,11 @@ hal_attribute_hwservice(hal_wifi_supplicant, hal_wifi_supplicant_hwservice)
+ # in addition to ioctls whitelisted for all domains, grant hal_wifi_supplicant priv_sock_ioctls.
+ allowxperm hal_wifi_supplicant self:udp_socket ioctl priv_sock_ioctls;
+ 
+-r_dir_file(hal_wifi_supplicant, sysfs_type)
++ifdef(`shiba_policy', `
++  r_dir_file({ hal_wifi_supplicant -coredomain }, sysfs_type)
++', `
++  r_dir_file(hal_wifi_supplicant, sysfs_type)
++')
+ r_dir_file(hal_wifi_supplicant, proc_net_type)
+ 
+ allow hal_wifi_supplicant kernel:system module_request;
+diff --git a/public/property.te b/public/property.te
+index 43b09db..4ec98ba 100644
+--- a/public/property.te
++++ b/public/property.te
+@@ -332,6 +332,8 @@ typeattribute system_prop        core_property_type;
+ typeattribute system_radio_prop  core_property_type;
+ typeattribute vold_prop          core_property_type;
+ 
++ifdef(`shiba_policy', `system_restricted_prop(usb_prop)')
++
+ neverallow * {
+   core_property_type
+   -audio_prop
+@@ -358,6 +360,7 @@ neverallow * {
+   -system_prop
+   -system_radio_prop
+   -vold_prop
++  ifdef(`shiba_policy', `-usb_prop')
+ }:file no_rw_file_perms;
+ 
+ # sigstop property is only used for debugging; should only be set by su which is permissive
+diff --git a/public/vold.te b/public/vold.te
+index d55f2d8..a619ebf 100644
+--- a/public/vold.te
++++ b/public/vold.te
+@@ -360,6 +360,7 @@ neverallow vold {
+   domain
+   -hal_health_storage_server
+   -hal_keymaster_server
++  ifdef(`shiba_policy', `-tee')
+   -system_suspend_server
+   -hal_bootctl_server
+   -healthd

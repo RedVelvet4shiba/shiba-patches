@@ -1,0 +1,4031 @@
+diff --git a/cmds/servicemanager/ServiceManager.cpp b/cmds/servicemanager/ServiceManager.cpp
+index e80c321..5523c59 100644
+--- a/cmds/servicemanager/ServiceManager.cpp
++++ b/cmds/servicemanager/ServiceManager.cpp
+@@ -326,6 +326,17 @@ Status ServiceManager::isDeclared(const std::string& name, bool* outReturn) {
+     *outReturn = false;
+ 
+ #ifndef VENDORSERVICEMANAGER
++    if (name.find('.') == std::string::npos && name.find('/') != std::string::npos) {
++        auto manifest = vintf::VintfObject::GetDeviceHalManifest();
++        if (manifest != nullptr) {
++            manifest->forEachInstance([&](const vintf::ManifestInstance& instance) {
++                *outReturn = instance.format() == vintf::HalFormat::NATIVE &&
++                        instance.package() + "/" + instance.instance() == name;
++                return !*outReturn;
++            });
++        }
++        return Status::ok();
++    }
+     *outReturn = isVintfDeclared(name);
+ #endif
+     return Status::ok();
+diff --git a/libs/binder/Android.bp b/libs/binder/Android.bp
+index b24a577..87e9def 100644
+--- a/libs/binder/Android.bp
++++ b/libs/binder/Android.bp
+@@ -99,6 +99,7 @@ cc_library {
+         "MemoryDealer.cpp",
+         "MemoryHeapBase.cpp",
+         "Parcel.cpp",
++        "ShibaCompat.cpp",
+         "ParcelFileDescriptor.cpp",
+         "PersistableBundle.cpp",
+         "ProcessState.cpp",
+diff --git a/libs/binder/Binder.cpp b/libs/binder/Binder.cpp
+index 6ca3b16..5012c88 100644
+--- a/libs/binder/Binder.cpp
++++ b/libs/binder/Binder.cpp
+@@ -134,6 +134,7 @@ public:
+     // unlocked objects
+     bool mRequestingSid = false;
+     sp<IBinder> mExtension;
++    bool mInheritRt = false;
+     int mPolicy = SCHED_NORMAL;
+     int mPriority = 0;
+ 
+@@ -282,6 +283,27 @@ sp<IBinder> BBinder::getExtension() {
+     return e->mExtension;
+ }
+ 
++bool BBinder::isInheritRt() {
++    Extras* e = mExtras.load(std::memory_order_acquire);
++
++    return e && e->mInheritRt;
++}
++
++void BBinder::setInheritRt(bool inheritRt) {
++    Extras* e = mExtras.load(std::memory_order_acquire);
++
++    if (!e) {
++        if (!inheritRt) {
++            return;
++        }
++
++        e = getOrCreateExtras();
++        if (!e) return;
++    }
++
++    e->mInheritRt = inheritRt;
++}
++
+ void BBinder::setMinSchedulerPolicy(int policy, int priority) {
+     switch (policy) {
+     case SCHED_NORMAL:
+diff --git a/libs/binder/IPCThreadState.cpp b/libs/binder/IPCThreadState.cpp
+index dc3994a..1267b4d 100644
+--- a/libs/binder/IPCThreadState.cpp
++++ b/libs/binder/IPCThreadState.cpp
+@@ -1236,7 +1236,7 @@ status_t IPCThreadState::executeCommand(int32_t cmd)
+             if ((tr.flags & TF_ONE_WAY) == 0) {
+                 LOG_ONEWAY("Sending reply to %d!", mCallingPid);
+                 if (error < NO_ERROR) reply.setError(error);
+-                sendReply(reply, 0);
++                sendReply(reply, tr.flags & IBinder::FLAG_CLEAR_BUF);
+             } else {
+                 if (error != OK || reply.dataSize() != 0) {
+                     alog << "oneway function results will be dropped but finished with status "
+diff --git a/libs/binder/Parcel.cpp b/libs/binder/Parcel.cpp
+index 5db1627..024a570 100644
+--- a/libs/binder/Parcel.cpp
++++ b/libs/binder/Parcel.cpp
+@@ -223,6 +223,9 @@ status_t Parcel::flattenBinder(const sp<IBinder>& binder)
+                 // override value, since it is set explicitly
+                 schedBits = schedPolicyMask(policy, priority);
+             }
++            if (local->isInheritRt()) {
++                obj.flags |= FLAT_BINDER_FLAG_INHERIT_RT;
++            }
+             if (local->isRequestingSid()) {
+                 obj.flags |= FLAT_BINDER_FLAG_TXN_SECURITY_CTX;
+             }
+@@ -318,6 +321,11 @@ size_t Parcel::dataCapacity() const
+     return mDataCapacity;
+ }
+ 
++void Parcel::markSensitive() const
++{
++    mDeallocZero = true;
++}
++
+ status_t Parcel::setDataSize(size_t size)
+ {
+     if (size > INT32_MAX) {
+@@ -2442,6 +2450,11 @@ void Parcel::freeData()
+     initState();
+ }
+ 
++static void zeroParcelData(void* data, size_t size) {
++    memset(data, 0, size);
++    __asm__ __volatile__("" : : "r"(data) : "memory");
++}
++
+ void Parcel::freeDataNoInit()
+ {
+     if (mOwner) {
+@@ -2464,6 +2477,9 @@ void Parcel::freeDataNoInit()
+               gParcelGlobalAllocCount--;
+             }
+             pthread_mutex_unlock(&gParcelGlobalAllocSizeLock);
++            if (mDeallocZero) {
++                zeroParcelData(mData, mDataCapacity);
++            }
+             free(mData);
+         }
+         if (mObjects) free(mObjects);
+@@ -2494,6 +2510,16 @@ status_t Parcel::growData(size_t len)
+             : continueWrite(newSize);
+ }
+ 
++static uint8_t* reallocZeroFree(uint8_t* data, size_t oldCapacity, size_t newCapacity, bool zero) {
++    if (!zero || !data) return (uint8_t*)realloc(data, newCapacity);
++    uint8_t* newData = newCapacity ? (uint8_t*)malloc(newCapacity) : nullptr;
++    if (newCapacity && !newData) return nullptr;
++    if (newData) memcpy(newData, data, std::min(oldCapacity, newCapacity));
++    zeroParcelData(data, oldCapacity);
++    free(data);
++    return newData;
++}
++
+ status_t Parcel::restartWrite(size_t desired)
+ {
+     if (desired > INT32_MAX) {
+@@ -2507,7 +2533,7 @@ status_t Parcel::restartWrite(size_t desired)
+         return continueWrite(desired);
+     }
+ 
+-    uint8_t* data = (uint8_t*)realloc(mData, desired);
++    uint8_t* data = reallocZeroFree(mData, mDataCapacity, desired, mDeallocZero);
+     if (!data && desired > mDataCapacity) {
+         mError = NO_MEMORY;
+         return NO_MEMORY;
+@@ -2669,7 +2695,7 @@ status_t Parcel::continueWrite(size_t desired)
+ 
+         // We own the data, so we can just do a realloc().
+         if (desired > mDataCapacity) {
+-            uint8_t* data = (uint8_t*)realloc(mData, desired);
++            uint8_t* data = reallocZeroFree(mData, mDataCapacity, desired, mDeallocZero);
+             if (data) {
+                 LOG_ALLOC("Parcel %p: continue from %zu to %zu capacity", this, mDataCapacity,
+                         desired);
+@@ -2741,6 +2767,7 @@ void Parcel::initState()
+     mHasFds = false;
+     mFdsKnown = true;
+     mAllowFds = true;
++    mDeallocZero = false;
+     mOwner = nullptr;
+     mOpenAshmemSize = 0;
+     mWorkSourceRequestHeaderPosition = 0;
+diff --git a/libs/binder/ProcessState.cpp b/libs/binder/ProcessState.cpp
+index 4b773e8..33fc668 100644
+--- a/libs/binder/ProcessState.cpp
++++ b/libs/binder/ProcessState.cpp
+@@ -123,6 +123,12 @@ sp<IBinder> ProcessState::getContextObject(const sp<IBinder>& /*caller*/)
+     return context;
+ }
+ 
++bool ProcessState::isThreadPoolStarted() const
++{
++    AutoMutex _l(mLock);
++    return mThreadPoolStarted;
++}
++
+ void ProcessState::startThreadPool()
+ {
+     AutoMutex _l(mLock);
+diff --git a/libs/binder/ShibaCompat.cpp b/libs/binder/ShibaCompat.cpp
+new file mode 100644
+index 0000000..cc23bd1
+--- /dev/null
++++ b/libs/binder/ShibaCompat.cpp
+@@ -0,0 +1,62 @@
++#include <binder/Binder.h>
++#include <binder/Parcel.h>
++#include <binder/Status.h>
++#include <cutils/trace.h>
++#include <utils/String8.h>
++
++namespace android
++{
++extern "C" void _ZN7android6Parcel13markForBinderERKNS_2spINS_7IBinderEEE(Parcel*, const sp<IBinder>&) {}
++
++extern "C" void _ZN7android6binder2os11trace_beginEmPKc(uint64_t tag, const char* name)
++{
++    atrace_begin(tag, name);
++}
++
++extern "C" void _ZN7android6binder2os9trace_endEm(uint64_t tag)
++{
++    atrace_end(tag);
++}
++
++extern "C" void _ZN7android7BBinder21setTransactionCodeMapEPKNS_19TransactionCodeDataE(BBinder*, const void*) {}
++
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wreturn-type-c-linkage"
++extern "C" binder::Status _ZNK7android6Parcel18enforceNoDataAvailEv(const Parcel* parcel)
++{
++    const size_t n = parcel->dataAvail();
++    if (n == 0)
++        return binder::Status::ok();
++
++    return binder::Status::fromExceptionCode(binder::Status::EX_BAD_PARCELABLE,
++                                             String8::format("Parcel data not fully consumed, unread size: %zu", n));
++}
++#pragma clang diagnostic pop
++
++extern "C" status_t _ZNK7android6Parcel26readOutVectorSizeWithCheckEmPi(const Parcel* parcel, size_t elmSize,
++                                                                        int32_t* size)
++{
++    if (status_t status = parcel->readInt32(size); status != OK)
++        return status;
++
++    if (*size < 0)
++        return OK;
++
++    int32_t allocationSize;
++
++    if (elmSize > INT32_MAX || __builtin_smul_overflow(static_cast<int32_t>(elmSize), *size, &allocationSize))
++        return NO_MEMORY;
++
++    return allocationSize >= 1000 * 1000 ? NO_MEMORY : OK;
++}
++
++extern "C" status_t _ZNK7android6binder6Status15writeOverParcelEPNS_6ParcelE(const binder::Status* status,
++                                                                             Parcel* parcel)
++{
++    parcel->setDataSize(0);
++    parcel->setDataPosition(0);
++
++    return status->writeToParcel(parcel);
++}
++
++} // namespace android
+diff --git a/libs/binder/Stability.cpp b/libs/binder/Stability.cpp
+index e1565fa..91069de 100644
+--- a/libs/binder/Stability.cpp
++++ b/libs/binder/Stability.cpp
+@@ -44,6 +44,14 @@ bool Stability::requiresVintfDeclaration(const sp<IBinder>& binder) {
+     return check(get(binder.get()), Level::VINTF);
+ }
+ 
++bool Stability::isVendorStable(const sp<IBinder>& binder) {
++    return check(get(binder.get()), Level::VENDOR);
++}
++
++bool Stability::isSystemStable(const sp<IBinder>& binder) {
++    return check(get(binder.get()), Level::SYSTEM);
++}
++
+ void Stability::tryMarkCompilationUnit(IBinder* binder) {
+     (void) set(binder, kLocalStability, false /*log*/);
+ }
+diff --git a/libs/binder/include/binder/Binder.h b/libs/binder/include/binder/Binder.h
+index 4cf0515..0d8ca89 100644
+--- a/libs/binder/include/binder/Binder.h
++++ b/libs/binder/include/binder/Binder.h
+@@ -85,6 +85,8 @@ public:
+     // SCHED_NORMAL: -20 <= priority <= 19
+     // SCHED_RR/SCHED_FIFO: 1 <= priority <= 99
+     __attribute__((weak))
++    bool                isInheritRt();
++    void                setInheritRt(bool inheritRt);
+     void                setMinSchedulerPolicy(int policy, int priority);
+     __attribute__((weak))
+     int                 getMinSchedulerPolicy();
+diff --git a/libs/binder/include/binder/IBinder.h b/libs/binder/include/binder/IBinder.h
+index 64604b7..c491903 100644
+--- a/libs/binder/include/binder/IBinder.h
++++ b/libs/binder/include/binder/IBinder.h
+@@ -63,6 +63,7 @@ public:
+ 
+         // Corresponds to TF_ONE_WAY -- an asynchronous call.
+         FLAG_ONEWAY             = 0x00000001,
++        FLAG_CLEAR_BUF          = 0x00000020,
+ 
+         // Private userspace flag for transaction which is being requested from
+         // a vendor context.
+diff --git a/libs/binder/include/binder/Parcel.h b/libs/binder/include/binder/Parcel.h
+index 4b1179f..cb27296 100644
+--- a/libs/binder/include/binder/Parcel.h
++++ b/libs/binder/include/binder/Parcel.h
+@@ -62,11 +62,13 @@ public:
+                         ~Parcel();
+     
+     const uint8_t*      data() const;
++    size_t              dataBufferSize() const { return mDataSize; }
+     size_t              dataSize() const;
+     size_t              dataAvail() const;
+     size_t              dataPosition() const;
+     size_t              dataCapacity() const;
+ 
++    void                markSensitive() const;
+     status_t            setDataSize(size_t size);
+     void                setDataPosition(size_t pos) const;
+     status_t            setDataCapacity(size_t size);
+@@ -533,6 +535,7 @@ private:
+     mutable bool        mFdsKnown;
+     mutable bool        mHasFds;
+     bool                mAllowFds;
++    mutable bool        mDeallocZero;
+ 
+     release_func        mOwner;
+     void*               mOwnerCookie;
+diff --git a/libs/binder/include/binder/ProcessState.h b/libs/binder/include/binder/ProcessState.h
+index e57ff1c..d71f22f 100644
+--- a/libs/binder/include/binder/ProcessState.h
++++ b/libs/binder/include/binder/ProcessState.h
+@@ -47,6 +47,7 @@ public:
+ 
+             sp<IBinder>         getContextObject(const sp<IBinder>& caller);
+ 
++            bool                isThreadPoolStarted() const;
+             void                startThreadPool();
+                         
+     typedef bool (*context_check_func)(const String16& name,
+diff --git a/libs/binder/include/binder/Stability.h b/libs/binder/include/binder/Stability.h
+index 2894482..911dc64 100644
+--- a/libs/binder/include/binder/Stability.h
++++ b/libs/binder/include/binder/Stability.h
+@@ -57,6 +57,8 @@ public:
+     // break the device during GSI or other tests.
+     static void markVndk(IBinder* binder);
+ 
++    static bool isVendorStable(const sp<IBinder>& binder);
++    static bool isSystemStable(const sp<IBinder>& binder);
+     // Returns true if the binder needs to be declared in the VINTF manifest or
+     // else false if the binder is local to the current partition.
+     static bool requiresVintfDeclaration(const sp<IBinder>& binder);
+diff --git a/libs/binder/ndk/Android.bp b/libs/binder/ndk/Android.bp
+index b37db43..82de7ed 100644
+--- a/libs/binder/ndk/Android.bp
++++ b/libs/binder/ndk/Android.bp
+@@ -73,6 +73,7 @@ cc_library {
+ 
+     target: {
+         android: {
++            shared_libs: ["libvndksupport"],
+             // Only one copy of this library on an Android device
+             static: {
+                 enabled: false,
+diff --git a/libs/binder/ndk/ibinder.cpp b/libs/binder/ndk/ibinder.cpp
+index 919150d..2f7c6b4 100644
+--- a/libs/binder/ndk/ibinder.cpp
++++ b/libs/binder/ndk/ibinder.cpp
+@@ -287,8 +287,34 @@ AIBinder_Class::AIBinder_Class(const char* interfaceDescriptor, AIBinder_Class_o
+     : onCreate(onCreate),
+       onDestroy(onDestroy),
+       onTransact(onTransact),
++      mInterfaceDescriptorUtf8(interfaceDescriptor),
+       mInterfaceDescriptor(interfaceDescriptor) {}
+ 
++bool AIBinder_Class::setTransactionCodeMap(const char** transactionCodeMap, size_t length) {
++    if (mTransactionCodeToFunction != nullptr) {
++        LOG(ERROR) << "mTransactionCodeToFunction is already set!";
++        return false;
++    }
++    mTransactionCodeToFunction = transactionCodeMap;
++    mTransactionCodeToFunctionLength = length;
++    return true;
++}
++
++const char* AIBinder_Class::getFunctionName(transaction_code_t code) const {
++    if (mTransactionCodeToFunction == nullptr) {
++        LOG(ERROR) << "mTransactionCodeToFunction is not set!";
++        return nullptr;
++    }
++
++    if (code < FIRST_CALL_TRANSACTION ||
++        code - FIRST_CALL_TRANSACTION >= mTransactionCodeToFunctionLength) {
++        LOG(ERROR) << "Function name for requested code not found!";
++        return nullptr;
++    }
++
++    return mTransactionCodeToFunction[code - FIRST_CALL_TRANSACTION];
++}
++
+ AIBinder_Class* AIBinder_Class_define(const char* interfaceDescriptor,
+                                       AIBinder_Class_onCreate onCreate,
+                                       AIBinder_Class_onDestroy onDestroy,
+@@ -315,6 +341,12 @@ void AIBinder_Class_setHandleShellCommand(AIBinder_Class* clazz,
+     clazz->handleShellCommand = handleShellCommand;
+ }
+ 
++AIBinder_DeathRecipient::TransferDeathRecipient::~TransferDeathRecipient() {
++    if (mOnUnlinked != nullptr) {
++        mOnUnlinked(mCookie);
++    }
++}
++
+ void AIBinder_DeathRecipient::TransferDeathRecipient::binderDied(const wp<IBinder>& who) {
+     CHECK(who == mWho);
+ 
+@@ -353,7 +385,7 @@ binder_status_t AIBinder_DeathRecipient::linkToDeath(sp<IBinder> binder, void* c
+     std::lock_guard<std::mutex> l(mDeathRecipientsMutex);
+ 
+     sp<TransferDeathRecipient> recipient =
+-            new TransferDeathRecipient(binder, cookie, this, mOnDied);
++            new TransferDeathRecipient(binder, cookie, this, mOnDied, mOnUnlinked);
+ 
+     status_t status = binder->linkToDeath(recipient, cookie, 0 /*flags*/);
+     if (status != STATUS_OK) {
+@@ -591,7 +623,7 @@ binder_status_t AIBinder_transact(AIBinder* binder, transaction_code_t code, APa
+         return STATUS_UNKNOWN_TRANSACTION;
+     }
+ 
+-    constexpr binder_flags_t kAllFlags = FLAG_PRIVATE_VENDOR | FLAG_ONEWAY;
++    constexpr binder_flags_t kAllFlags = FLAG_PRIVATE_VENDOR | FLAG_ONEWAY | android::IBinder::FLAG_CLEAR_BUF;
+     if ((flags & ~kAllFlags) != 0) {
+         LOG(ERROR) << __func__ << ": Unrecognized flags sent: " << flags;
+         return STATUS_BAD_VALUE;
+@@ -676,3 +708,62 @@ binder_status_t AIBinder_setExtension(AIBinder* binder, AIBinder* ext) {
+     rawBinder->setExtension(ext->getBinder());
+     return STATUS_OK;
+ }
++
++void AIBinder_DeathRecipient::setOnUnlinked(AIBinder_DeathRecipient_onBinderUnlinked onUnlinked) {
++    mOnUnlinked = onUnlinked;
++}
++
++extern "C" {
++
++void AIBinder_Class_setTransactionCodeToFunctionNameMap(AIBinder_Class* clazz,
++                                                        const char** transactionCodeToFunction,
++                                                        size_t length) {
++    CHECK(clazz != nullptr);
++    CHECK(transactionCodeToFunction != nullptr);
++    CHECK(clazz->setTransactionCodeMap(transactionCodeToFunction, length));
++}
++
++const char* AIBinder_Class_getFunctionName(AIBinder_Class* clazz, transaction_code_t code) {
++    CHECK(clazz != nullptr);
++    return clazz->getFunctionName(code);
++}
++
++const char* AIBinder_Class_getDescriptor(const AIBinder_Class* clazz) {
++    CHECK(clazz != nullptr) << "getDescriptor requires non-null clazz";
++
++    return clazz->getInterfaceDescriptorUtf8();
++}
++
++void AIBinder_DeathRecipient_setOnUnlinked(AIBinder_DeathRecipient* recipient,
++                                           AIBinder_DeathRecipient_onBinderUnlinked onUnlinked) {
++    if (recipient == nullptr) {
++        return;
++    }
++
++    recipient->setOnUnlinked(onUnlinked);
++}
++
++void AIBinder_setRequestingSid(AIBinder* binder, bool requestingSid) {
++    ABBinder* localBinder = binder->asABBinder();
++    if (localBinder == nullptr) {
++        LOG(FATAL) << "AIBinder_setRequestingSid must be called on a local binder";
++    }
++    localBinder->setRequestingSid(requestingSid);
++}
++
++const char* AIBinder_getCallingSid() {
++    return ::android::IPCThreadState::self()->getCallingSid();
++}
++
++void AIBinder_setMinSchedulerPolicy(AIBinder* binder, int policy, int priority) {
++    binder->asABBinder()->setMinSchedulerPolicy(policy, priority);
++}
++
++void AIBinder_setInheritRt(AIBinder* binder, bool inheritRt) {
++    ABBinder* localBinder = binder->asABBinder();
++    CHECK(localBinder != nullptr) << "AIBinder_setInheritRt must be called on a local binder";
++
++    localBinder->setInheritRt(inheritRt);
++}
++
++}
+diff --git a/libs/binder/ndk/ibinder_internal.h b/libs/binder/ndk/ibinder_internal.h
+index 902fe79..77a062a 100644
+--- a/libs/binder/ndk/ibinder_internal.h
++++ b/libs/binder/ndk/ibinder_internal.h
+@@ -107,6 +107,9 @@ struct AIBinder_Class {
+     AIBinder_Class(const char* interfaceDescriptor, AIBinder_Class_onCreate onCreate,
+                    AIBinder_Class_onDestroy onDestroy, AIBinder_Class_onTransact onTransact);
+ 
++    const char* getInterfaceDescriptorUtf8() const { return mInterfaceDescriptorUtf8.c_str(); }
++    bool setTransactionCodeMap(const char** transactionCodeMap, size_t length);
++    const char* getFunctionName(transaction_code_t code) const;
+     const ::android::String16& getInterfaceDescriptor() const { return mInterfaceDescriptor; }
+ 
+     // required to be non-null, implemented for every class
+@@ -119,11 +122,16 @@ struct AIBinder_Class {
+     AIBinder_handleShellCommand handleShellCommand = nullptr;
+ 
+    private:
++    const std::string mInterfaceDescriptorUtf8;
++    const char** mTransactionCodeToFunction = nullptr;
++    size_t mTransactionCodeToFunctionLength = 0;
+     // This must be a String16 since BBinder virtual getInterfaceDescriptor returns a reference to
+     // one.
+     const ::android::String16 mInterfaceDescriptor;
+ };
+ 
++typedef void (*AIBinder_DeathRecipient_onBinderUnlinked)(void* cookie);
++
+ // Ownership is like this (when linked to death):
+ //
+ //   AIBinder_DeathRecipient -sp-> TransferDeathRecipient <-wp-> IBinder
+@@ -136,8 +144,14 @@ struct AIBinder_DeathRecipient : ::android::RefBase {
+     struct TransferDeathRecipient : ::android::IBinder::DeathRecipient {
+         TransferDeathRecipient(const ::android::wp<::android::IBinder>& who, void* cookie,
+                                const ::android::wp<AIBinder_DeathRecipient>& parentRecipient,
+-                               const AIBinder_DeathRecipient_onBinderDied onDied)
+-            : mWho(who), mCookie(cookie), mParentRecipient(parentRecipient), mOnDied(onDied) {}
++                               const AIBinder_DeathRecipient_onBinderDied onDied,
++                               const AIBinder_DeathRecipient_onBinderUnlinked onUnlinked)
++            : mWho(who),
++              mCookie(cookie),
++              mParentRecipient(parentRecipient),
++              mOnDied(onDied),
++              mOnUnlinked(onUnlinked) {}
++        ~TransferDeathRecipient() override;
+ 
+         void binderDied(const ::android::wp<::android::IBinder>& who) override;
+ 
+@@ -153,8 +167,10 @@ struct AIBinder_DeathRecipient : ::android::RefBase {
+         // This is kept separately from AIBinder_DeathRecipient in case the death recipient is
+         // deleted while the death notification is fired
+         const AIBinder_DeathRecipient_onBinderDied mOnDied;
++        const AIBinder_DeathRecipient_onBinderUnlinked mOnUnlinked;
+     };
+ 
++    void setOnUnlinked(AIBinder_DeathRecipient_onBinderUnlinked onUnlinked);
+     explicit AIBinder_DeathRecipient(AIBinder_DeathRecipient_onBinderDied onDied);
+     binder_status_t linkToDeath(::android::sp<::android::IBinder>, void* cookie);
+     binder_status_t unlinkToDeath(::android::sp<::android::IBinder> binder, void* cookie);
+@@ -168,4 +184,5 @@ struct AIBinder_DeathRecipient : ::android::RefBase {
+     std::mutex mDeathRecipientsMutex;
+     std::vector<::android::sp<TransferDeathRecipient>> mDeathRecipients;
+     AIBinder_DeathRecipient_onBinderDied mOnDied;
++    AIBinder_DeathRecipient_onBinderUnlinked mOnUnlinked = nullptr;
+ };
+diff --git a/libs/binder/ndk/include_platform/android/binder_manager.h b/libs/binder/ndk/include_platform/android/binder_manager.h
+index 055c79b..beef28d 100644
+--- a/libs/binder/ndk/include_platform/android/binder_manager.h
++++ b/libs/binder/ndk/include_platform/android/binder_manager.h
+@@ -50,4 +50,18 @@ __attribute__((warn_unused_result)) AIBinder* AServiceManager_checkService(const
+  */
+ __attribute__((warn_unused_result)) AIBinder* AServiceManager_getService(const char* instance);
+ 
++typedef enum AServiceManager_AddServiceFlag {
++    ADD_SERVICE_ALLOW_ISOLATED = 1 << 0,
++    ADD_SERVICE_DUMP_FLAG_PRIORITY_CRITICAL = 1 << 1,
++    ADD_SERVICE_DUMP_FLAG_PRIORITY_HIGH = 1 << 2,
++    ADD_SERVICE_DUMP_FLAG_PRIORITY_NORMAL = 1 << 3,
++    ADD_SERVICE_DUMP_FLAG_PRIORITY_DEFAULT = 1 << 4,
++    ADD_SERVICE_DUMP_FLAG_PROTO = 1 << 5,
++} AServiceManager_AddServiceFlag;
++
++binder_exception_t AServiceManager_addServiceWithFlags(AIBinder* binder, const char* instance,
++                                                       AServiceManager_AddServiceFlag flags);
++AIBinder* AServiceManager_waitForService(const char* instance);
++bool AServiceManager_isDeclared(const char* instance);
++
+ __END_DECLS
+diff --git a/libs/binder/ndk/include_platform/android/binder_process.h b/libs/binder/ndk/include_platform/android/binder_process.h
+index fdefbb4..ff64357 100644
+--- a/libs/binder/ndk/include_platform/android/binder_process.h
++++ b/libs/binder/ndk/include_platform/android/binder_process.h
+@@ -37,4 +37,6 @@ bool ABinderProcess_setThreadPoolMaxThreadCount(uint32_t numThreads);
+  */
+ void ABinderProcess_joinThreadPool();
+ 
++bool ABinderProcess_isThreadPoolStarted(void);
++
+ __END_DECLS
+diff --git a/libs/binder/ndk/libbinder_ndk.map.txt b/libs/binder/ndk/libbinder_ndk.map.txt
+index a9eba47..6fafaca 100644
+--- a/libs/binder/ndk/libbinder_ndk.map.txt
++++ b/libs/binder/ndk/libbinder_ndk.map.txt
+@@ -115,7 +115,73 @@ LIBBINDER_NDK30 { # introduced=30
+     *;
+ };
+ 
++LIBBINDER_NDK31 { # introduced=31
++  global:
++    AServiceManager_registerLazyService;
++    AServiceManager_isDeclared; # apex llndk
++    AServiceManager_waitForService; # apex llndk
++    AIBinder_Class_getDescriptor;
++    AParcel_appendFrom;
++    AParcel_create;
++    AParcel_getDataSize;
++    AParcel_markSensitive;
++    AParcel_reset;
++    AIBinder_getCallingSid; # apex
++    AIBinder_setRequestingSid; # apex
++  local:
++    *;
++};
++
++LIBBINDER_NDK33 { # introduced=33
++  global:
++    AIBinder_DeathRecipient_setOnUnlinked;
++    AParcel_marshal;
++    AParcel_unmarshal;
++    AIBinder_setInheritRt; # apex llndk
++    AIBinder_setMinSchedulerPolicy; # apex llndk
++  local:
++    *;
++};
++
++LIBBINDER_NDK34 { # introduced=34
++  global:
++    ABinderProcess_isThreadPoolStarted; # apex llndk
++    AServiceManager_addServiceWithFlags; # apex llndk
++  local:
++    *;
++};
++
++LIBBINDER_NDK35 { # introduced=35
++  global:
++    APersistableBundle_readFromParcel;
++    APersistableBundle_writeToParcel;
++    APersistableBundle_new;
++    APersistableBundle_delete;
++    APersistableBundle_dup;
++    AServiceManager_openDeclaredPassthroughHal; # apex llndk
++  local:
++    *;
++};
++
++LIBBINDER_NDK36 { # introduced=36
++  global:
++    AIBinder_Class_setTransactionCodeToFunctionNameMap;
++    AIBinder_Class_getFunctionName;
++  local:
++    *;
++};
++
++LIBBINDER_NDK37 { # introduced=37
++  global:
++    AIBinder_requiresVintfDeclaration;
++    AIBinder_isVendorStable;
++    AIBinder_isSystemStable;
++  local:
++    *;
++};
++
+ LIBBINDER_NDK_PLATFORM {
+   global:
+     AParcel_getAllowFds;
++    AParcel_viewPlatformParcel;
+ };
+diff --git a/libs/binder/ndk/parcel.cpp b/libs/binder/ndk/parcel.cpp
+index c33c44f..f3dc040 100644
+--- a/libs/binder/ndk/parcel.cpp
++++ b/libs/binder/ndk/parcel.cpp
+@@ -27,6 +27,7 @@
+ #include <android-base/unique_fd.h>
+ #include <binder/Parcel.h>
+ #include <binder/ParcelFileDescriptor.h>
++#include <binder/PersistableBundle.h>
+ #include <utils/Unicode.h>
+ 
+ using ::android::IBinder;
+@@ -648,3 +649,88 @@ bool AParcel_getAllowFds(const AParcel* parcel) {
+ }
+ 
+ // @END
++
++extern "C" {
++
++binder_status_t AParcel_reset(AParcel* parcel) {
++    parcel->get()->freeData();
++    return STATUS_OK;
++}
++
++void AParcel_markSensitive(const AParcel* parcel) {
++    parcel->get()->markSensitive();
++}
++
++int32_t AParcel_getDataSize(const AParcel* parcel) {
++    return parcel->get()->dataSize();
++}
++
++binder_status_t AParcel_appendFrom(const AParcel* from, AParcel* to, int32_t start, int32_t size) {
++    status_t status = to->get()->appendFrom(from->get(), start, size);
++    return PruneStatusT(status);
++}
++
++Parcel* AParcel_viewPlatformParcel(AParcel* parcel) {
++    return parcel ? parcel->get() : nullptr;
++}
++
++binder_status_t AParcel_unmarshal(AParcel* parcel, const uint8_t* buffer, size_t len) {
++    if (!parcel || (!buffer && len)) return STATUS_UNEXPECTED_NULL;
++    return PruneStatusT(parcel->get()->setData(buffer, len));
++}
++
++binder_status_t AParcel_marshal(const AParcel* parcel, uint8_t* buffer, size_t start, size_t len) {
++    if (parcel->get()->objectsCount()) {
++        return STATUS_INVALID_OPERATION;
++    }
++    size_t dataSize = parcel->get()->dataBufferSize();
++    if (len > dataSize || start > dataSize - len) {
++        return STATUS_BAD_VALUE;
++    }
++    const uint8_t* internalBuffer = parcel->get()->data();
++    if (internalBuffer == nullptr || buffer == nullptr) {
++        return STATUS_UNEXPECTED_NULL;
++    }
++    memcpy(buffer, internalBuffer + start, len);
++    return STATUS_OK;
++}
++
++struct APersistableBundle {
++    android::os::PersistableBundle mPBundle;
++};
++
++APersistableBundle* APersistableBundle_new() {
++    return new (std::nothrow) APersistableBundle();
++}
++
++APersistableBundle* APersistableBundle_dup(const APersistableBundle* bundle) {
++    return bundle ? new (std::nothrow) APersistableBundle(*bundle) : nullptr;
++}
++
++void APersistableBundle_delete(APersistableBundle* pBundle) {
++    delete pBundle;
++}
++
++binder_status_t APersistableBundle_readFromParcel(const AParcel* parcel,
++                                                  APersistableBundle** outPBundle) {
++    if (!parcel || !outPBundle) return STATUS_BAD_VALUE;
++    std::unique_ptr<APersistableBundle> bundle(APersistableBundle_new());
++    if (!bundle) return STATUS_NO_MEMORY;
++    binder_status_t status = bundle->mPBundle.readFromParcel(parcel->get());
++    if (status == STATUS_OK) {
++        *outPBundle = bundle.release();
++    }
++    return status;
++}
++
++binder_status_t APersistableBundle_writeToParcel(const APersistableBundle* pBundle,
++                                                 AParcel* parcel) {
++    if (!parcel || !pBundle) return STATUS_BAD_VALUE;
++    return pBundle->mPBundle.writeToParcel(parcel->get());
++}
++
++AParcel* AParcel_create() {
++    return new AParcel(nullptr);
++}
++
++}
+diff --git a/libs/binder/ndk/process.cpp b/libs/binder/ndk/process.cpp
+index c89caaf..759a941 100644
+--- a/libs/binder/ndk/process.cpp
++++ b/libs/binder/ndk/process.cpp
+@@ -31,6 +31,9 @@ void ABinderProcess_startThreadPool() {
+ bool ABinderProcess_setThreadPoolMaxThreadCount(uint32_t numThreads) {
+     return ProcessState::self()->setThreadPoolMaxThreadCount(numThreads) == 0;
+ }
++bool ABinderProcess_isThreadPoolStarted(void) {
++    return ProcessState::self()->isThreadPoolStarted();
++}
+ void ABinderProcess_joinThreadPool() {
+     IPCThreadState::self()->joinThreadPool();
+ }
+diff --git a/libs/binder/ndk/service_manager.cpp b/libs/binder/ndk/service_manager.cpp
+index d0b166d..146195b 100644
+--- a/libs/binder/ndk/service_manager.cpp
++++ b/libs/binder/ndk/service_manager.cpp
+@@ -19,7 +19,13 @@
+ #include "ibinder_internal.h"
+ #include "status_internal.h"
+ 
++#include <android-base/logging.h>
+ #include <binder/IServiceManager.h>
++#include <binder/LazyServiceRegistrar.h>
++
++#ifdef __ANDROID__
++#include <vndksupport/linker.h>
++#endif
+ 
+ using ::android::defaultServiceManager;
+ using ::android::IBinder;
+@@ -37,6 +43,12 @@ binder_status_t AServiceManager_addService(AIBinder* binder, const char* instanc
+     status_t status = sm->addService(String16(instance), binder->getBinder());
+     return PruneStatusT(status);
+ }
++extern "C" binder_status_t AServiceManager_registerLazyService(AIBinder* binder, const char* instance) {
++    if (!binder || !instance) return STATUS_UNEXPECTED_NULL;
++    auto& registrar = android::binder::LazyServiceRegistrar::getInstance();
++    return PruneStatusT(registrar.registerService(binder->getBinder(), instance));
++}
++
+ AIBinder* AServiceManager_checkService(const char* instance) {
+     if (instance == nullptr) {
+         return nullptr;
+@@ -61,3 +73,74 @@ AIBinder* AServiceManager_getService(const char* instance) {
+     AIBinder_incStrong(ret.get());
+     return ret.get();
+ }
++
++binder_exception_t AServiceManager_addServiceWithFlags(AIBinder* binder, const char* instance,
++                                                       const AServiceManager_AddServiceFlag flags) {
++    if (binder == nullptr || instance == nullptr) {
++        return EX_ILLEGAL_ARGUMENT;
++    }
++
++    sp<IServiceManager> sm = defaultServiceManager();
++
++    bool allowIsolated = flags & AServiceManager_AddServiceFlag::ADD_SERVICE_ALLOW_ISOLATED;
++    int dumpFlags = 0;
++    if (flags & AServiceManager_AddServiceFlag::ADD_SERVICE_DUMP_FLAG_PRIORITY_CRITICAL) {
++        dumpFlags |= IServiceManager::DUMP_FLAG_PRIORITY_CRITICAL;
++    }
++    if (flags & AServiceManager_AddServiceFlag::ADD_SERVICE_DUMP_FLAG_PRIORITY_HIGH) {
++        dumpFlags |= IServiceManager::DUMP_FLAG_PRIORITY_HIGH;
++    }
++    if (flags & AServiceManager_AddServiceFlag::ADD_SERVICE_DUMP_FLAG_PRIORITY_NORMAL) {
++        dumpFlags |= IServiceManager::DUMP_FLAG_PRIORITY_NORMAL;
++    }
++    if (flags & AServiceManager_AddServiceFlag::ADD_SERVICE_DUMP_FLAG_PRIORITY_DEFAULT) {
++        dumpFlags |= IServiceManager::DUMP_FLAG_PRIORITY_DEFAULT;
++    }
++    if (flags & AServiceManager_AddServiceFlag::ADD_SERVICE_DUMP_FLAG_PROTO) {
++        dumpFlags |= IServiceManager::DUMP_FLAG_PROTO;
++    }
++    if (dumpFlags == 0) {
++        dumpFlags = IServiceManager::DUMP_FLAG_PRIORITY_DEFAULT;
++    }
++    status_t exception =
++            sm->addService(String16(instance), binder->getBinder(), allowIsolated, dumpFlags);
++
++    return PruneException(exception);
++}
++
++AIBinder* AServiceManager_waitForService(const char* instance) {
++    if (instance == nullptr) {
++        return nullptr;
++    }
++
++    sp<IServiceManager> sm = defaultServiceManager();
++    sp<IBinder> binder = sm->waitForService(String16(instance));
++
++    sp<AIBinder> ret = ABpBinder::lookupOrCreateFromBinder(binder);
++    AIBinder_incStrong(ret.get());
++    return ret.get();
++}
++
++bool AServiceManager_isDeclared(const char* instance) {
++    if (instance == nullptr) {
++        return false;
++    }
++
++    sp<IServiceManager> sm = defaultServiceManager();
++    return sm->isDeclared(String16(instance));
++}
++
++extern "C" void* AServiceManager_openDeclaredPassthroughHal(const char* interface,
++                                                             const char* instance, int flag) {
++    CHECK(interface != nullptr);
++    CHECK(instance != nullptr);
++#ifdef __ANDROID__
++    std::string name = std::string(interface) + "/" + instance;
++    if (!AServiceManager_isDeclared(name.c_str())) return nullptr;
++    std::string libraryName = std::string(interface) + "." + instance + ".so";
++    return android_load_sphal_library(libraryName.c_str(), flag);
++#else
++    (void)flag;
++    return nullptr;
++#endif
++}
+diff --git a/libs/binder/ndk/stability.cpp b/libs/binder/ndk/stability.cpp
+index a5b3ece..902dfe1 100644
+--- a/libs/binder/ndk/stability.cpp
++++ b/libs/binder/ndk/stability.cpp
+@@ -43,3 +43,15 @@ void AIBinder_markSystemStability(AIBinder* binder) {
+ void AIBinder_markVintfStability(AIBinder* binder) {
+     Stability::markVintf(binder->getBinder().get());
+ }
++
++extern "C" bool AIBinder_requiresVintfDeclaration(AIBinder* binder) {
++    return Stability::requiresVintfDeclaration(binder->getBinder());
++}
++
++extern "C" bool AIBinder_isVendorStable(AIBinder* binder) {
++    return Stability::isVendorStable(binder->getBinder());
++}
++
++extern "C" bool AIBinder_isSystemStable(AIBinder* binder) {
++    return Stability::isSystemStable(binder->getBinder());
++}
+diff --git a/libs/gui/view/Surface.cpp b/libs/gui/view/Surface.cpp
+index d64dfd5..55fd315 100644
+--- a/libs/gui/view/Surface.cpp
++++ b/libs/gui/view/Surface.cpp
+@@ -23,6 +23,7 @@
+ #include <utils/Log.h>
+ 
+ #include <gui/IGraphicBufferProducer.h>
++#include <gui/Surface.h>
+ 
+ namespace android {
+ namespace view {
+@@ -82,4 +83,27 @@ String16 Surface::readMaybeEmptyString16(const Parcel* parcel) {
+ }
+ 
+ } // namespace view
++
++extern "C" status_t Surface_readFromParcel(const Parcel* parcel, ANativeWindow** out) {
++    view::Surface data;
++    status_t status = data.readFromParcel(parcel);
++    if (status != OK) return status;
++    *out = nullptr;
++    if (!data.graphicBufferProducer) return OK;
++    sp<Surface> surface = new Surface(data.graphicBufferProducer, true);
++    *out = surface.get();
++    ANativeWindow_acquire(*out);
++    return OK;
++}
++
++extern "C" status_t Surface_writeToParcel(ANativeWindow* window, Parcel* parcel) {
++    int type = 0;
++    if (window->query(window, NATIVE_WINDOW_CONCRETE_TYPE, &type) || type != NATIVE_WINDOW_SURFACE) {
++        return BAD_VALUE;
++    }
++    view::Surface data;
++    data.graphicBufferProducer = static_cast<Surface*>(window)->getIGraphicBufferProducer();
++    return data.writeToParcel(parcel);
++}
++
+ } // namespace android
+diff --git a/libs/nativewindow/AHardwareBuffer.cpp b/libs/nativewindow/AHardwareBuffer.cpp
+index 1ec73ce..6953e9b 100644
+--- a/libs/nativewindow/AHardwareBuffer.cpp
++++ b/libs/nativewindow/AHardwareBuffer.cpp
+@@ -26,6 +26,10 @@
+ #include <log/log.h>
+ #include <utils/StrongPointer.h>
+ #include <ui/GraphicBuffer.h>
++#include <ui/GraphicBufferMapper.h>
++#include <android/data_space.h>
++#include <android/binder_parcel.h>
++#include <binder/Parcel.h>
+ #include <system/graphics.h>
+ 
+ #include <private/android/AHardwareBufferHelpers.h>
+@@ -93,6 +97,41 @@ void AHardwareBuffer_describe(const AHardwareBuffer* buffer,
+     outDesc->rfu1 = 0;
+ }
+ 
++extern "C" Parcel* AParcel_viewPlatformParcel(AParcel* parcel);
++
++extern "C" binder_status_t AHardwareBuffer_readFromParcel(const AParcel* parcel,
++                                                         AHardwareBuffer** outBuffer) {
++    if (!parcel || !outBuffer) return STATUS_BAD_VALUE;
++    const Parcel* source = AParcel_viewPlatformParcel(const_cast<AParcel*>(parcel));
++    sp<GraphicBuffer> buffer = new GraphicBuffer();
++    status_t status = source->read(*buffer);
++    if (status != OK) return status;
++    *outBuffer = AHardwareBuffer_from_GraphicBuffer(buffer.get());
++    AHardwareBuffer_acquire(*outBuffer);
++    return STATUS_OK;
++}
++
++extern "C" binder_status_t AHardwareBuffer_writeToParcel(const AHardwareBuffer* buffer,
++                                                        AParcel* parcel) {
++    if (!buffer || !parcel) return STATUS_BAD_VALUE;
++    return AParcel_viewPlatformParcel(parcel)->write(*AHardwareBuffer_to_GraphicBuffer(buffer));
++}
++
++extern "C" ADataSpace AHardwareBuffer_getDataSpace(const AHardwareBuffer* buffer) {
++    if (!buffer) return ADATASPACE_UNKNOWN;
++    ui::Dataspace dataspace;
++    auto handle = AHardwareBuffer_to_GraphicBuffer(buffer)->handle;
++    if (GraphicBufferMapper::get().getDataspace(handle, &dataspace) != OK) return ADATASPACE_UNKNOWN;
++    return static_cast<ADataSpace>(dataspace);
++}
++
++extern "C" int AHardwareBuffer_getId(const AHardwareBuffer* buffer, uint64_t* outId) {
++    if (!buffer || !outId) return BAD_VALUE;
++
++    *outId = AHardwareBuffer_to_GraphicBuffer(buffer)->getId();
++    return 0;
++}
++
+ int AHardwareBuffer_lockAndGetInfo(AHardwareBuffer* buffer, uint64_t usage,
+         int32_t fence, const ARect* rect, void** outVirtualAddress,
+         int32_t* outBytesPerPixel, int32_t* outBytesPerStride) {
+diff --git a/libs/nativewindow/ANativeWindow.cpp b/libs/nativewindow/ANativeWindow.cpp
+index fd1793b..c5159ab 100644
+--- a/libs/nativewindow/ANativeWindow.cpp
++++ b/libs/nativewindow/ANativeWindow.cpp
+@@ -24,6 +24,9 @@
+ #include <private/android/AHardwareBufferHelpers.h>
+ 
+ #include <ui/GraphicBuffer.h>
++#include <android/binder_parcel.h>
++#include <binder/Parcel.h>
++#include <dlfcn.h>
+ 
+ using namespace android;
+ 
+@@ -64,6 +67,29 @@ static bool isDataSpaceValid(ANativeWindow* window, int32_t dataSpace) {
+  * NDK
+  **************************************************************************************************/
+ 
++extern "C" Parcel* AParcel_viewPlatformParcel(AParcel* parcel);
++
++static void* surfaceFunction(const char* name) {
++    static void* gui = dlopen("libgui.so", RTLD_NOW | RTLD_LOCAL);
++    return gui ? dlsym(gui, name) : nullptr;
++}
++
++extern "C" binder_status_t ANativeWindow_readFromParcel(const AParcel* parcel, ANativeWindow** out) {
++    if (!parcel || !out) return STATUS_BAD_VALUE;
++    using Read = status_t (*)(const Parcel*, ANativeWindow**);
++    static auto read = reinterpret_cast<Read>(surfaceFunction("Surface_readFromParcel"));
++    if (!read) return STATUS_FAILED_TRANSACTION;
++    return read(AParcel_viewPlatformParcel(const_cast<AParcel*>(parcel)), out);
++}
++
++extern "C" binder_status_t ANativeWindow_writeToParcel(ANativeWindow* window, AParcel* parcel) {
++    if (!window || !parcel) return STATUS_BAD_VALUE;
++    using Write = status_t (*)(ANativeWindow*, Parcel*);
++    static auto write = reinterpret_cast<Write>(surfaceFunction("Surface_writeToParcel"));
++    if (!write) return STATUS_FAILED_TRANSACTION;
++    return write(window, AParcel_viewPlatformParcel(parcel));
++}
++
+ void ANativeWindow_acquire(ANativeWindow* window) {
+     // incStrong/decStrong token must be the same, doesn't matter what it is
+     window->incStrong((void*)ANativeWindow_acquire);
+diff --git a/libs/nativewindow/Android.bp b/libs/nativewindow/Android.bp
+index 52d73e0..91814d7 100644
+--- a/libs/nativewindow/Android.bp
++++ b/libs/nativewindow/Android.bp
+@@ -62,6 +62,8 @@ cc_library {
+     ],
+ 
+     shared_libs: [
++        "libbinder",
++        "libbinder_ndk",
+         "libcutils",
+         "liblog",
+         "libutils",
+diff --git a/libs/nativewindow/libnativewindow.map.txt b/libs/nativewindow/libnativewindow.map.txt
+index 1b5d20d..2f4ddae 100644
+--- a/libs/nativewindow/libnativewindow.map.txt
++++ b/libs/nativewindow/libnativewindow.map.txt
+@@ -4,6 +4,10 @@ LIBNATIVEWINDOW {
+     AHardwareBuffer_allocate;
+     AHardwareBuffer_createFromHandle; # llndk # apex
+     AHardwareBuffer_describe;
++    AHardwareBuffer_getDataSpace;
++    AHardwareBuffer_readFromParcel;
++    AHardwareBuffer_writeToParcel;
++    AHardwareBuffer_getId; # introduced=31
+     AHardwareBuffer_getNativeHandle; # llndk # apex
+     AHardwareBuffer_isSupported; # introduced=29
+     AHardwareBuffer_lock;
+@@ -17,6 +21,8 @@ LIBNATIVEWINDOW {
+     ANativeWindow_OemStorageGet; # llndk
+     ANativeWindow_OemStorageSet; # llndk
+     ANativeWindow_acquire;
++    ANativeWindow_readFromParcel;
++    ANativeWindow_writeToParcel;
+     ANativeWindow_cancelBuffer; # llndk
+     ANativeWindow_dequeueBuffer; # llndk
+     ANativeWindow_getBuffersDataSpace; # introduced=28
+diff --git a/libs/ui/Gralloc4.cpp b/libs/ui/Gralloc4.cpp
+index b08241f..c2286fe 100644
+--- a/libs/ui/Gralloc4.cpp
++++ b/libs/ui/Gralloc4.cpp
+@@ -16,6 +16,8 @@
+ 
+ #define LOG_TAG "Gralloc4"
+ 
++#include <android-base/properties.h>
++#include <dlfcn.h>
+ #include <hidl/ServiceManagement.h>
+ #include <hwbinder/IPCThreadState.h>
+ #include <ui/Gralloc4.h>
+@@ -46,6 +48,18 @@ namespace android {
+ 
+ namespace {
+ 
++template <typename T>
++T* loadShibaGralloc(const char* symbol) {
++    if (base::GetProperty("ro.product.vendor.device", "") != "shiba") return nullptr;
++    static void* library = dlopen("libshiba_gralloc.so", RTLD_NOW | RTLD_LOCAL);
++    if (!library) {
++        ALOGE("Cannot load shiba gralloc: %s", dlerror());
++        return nullptr;
++    }
++    auto create = reinterpret_cast<T* (*)()>(dlsym(library, symbol));
++    return create ? create() : nullptr;
++}
++
+ static constexpr Error kTransactionError = Error::NO_RESOURCES;
+ 
+ uint64_t getValidUsageBits() {
+@@ -94,7 +108,8 @@ void Gralloc4Mapper::preload() {
+ }
+ 
+ Gralloc4Mapper::Gralloc4Mapper() {
+-    mMapper = IMapper::getService();
++    mMapper = loadShibaGralloc<IMapper>("createShibaMapper");
++    if (!mMapper) mMapper = IMapper::getService();
+     if (mMapper == nullptr) {
+         ALOGI("mapper 4.x is not supported");
+         return;
+@@ -1057,7 +1072,8 @@ std::string Gralloc4Mapper::dumpBuffers(bool less) const {
+ }
+ 
+ Gralloc4Allocator::Gralloc4Allocator(const Gralloc4Mapper& mapper) : mMapper(mapper) {
+-    mAllocator = IAllocator::getService();
++    mAllocator = loadShibaGralloc<IAllocator>("createShibaAllocator");
++    if (!mAllocator) mAllocator = IAllocator::getService();
+     if (mAllocator == nullptr) {
+         ALOGW("allocator 3.x is not supported");
+         return;
+diff --git a/services/sensorservice/aidl/Android.bp b/services/sensorservice/aidl/Android.bp
+new file mode 100644
+index 0000000..2faac5d
+--- /dev/null
++++ b/services/sensorservice/aidl/Android.bp
+@@ -0,0 +1,66 @@
++genrule {
++    name: "libsensorserviceaidl_gen",
++    tools: ["aidl"],
++    srcs: [
++        "android/frameworks/sensorservice/IDirectReportChannel.aidl",
++        "android/frameworks/sensorservice/IEventQueue.aidl",
++        "android/frameworks/sensorservice/IEventQueueCallback.aidl",
++        "android/frameworks/sensorservice/ISensorManager.aidl",
++        "android/hardware/common/Ashmem.aidl",
++        "android/hardware/sensors/SensorInfo.aidl",
++    ],
++    cmd: "for f in $(in); do $(location aidl) --lang=cpp -Iframeworks/native/services/sensorservice/aidl " +
++        "-o $(genDir) -h $(genDir) $$f || exit 1; done && " +
++        "sed -i 's/markCompilationUnit(this)/markVintf(this)/' $(genDir)/android/frameworks/sensorservice/*.cpp",
++    out: [
++        "android/frameworks/sensorservice/BnDirectReportChannel.h",
++        "android/frameworks/sensorservice/BnEventQueue.h",
++        "android/frameworks/sensorservice/BnEventQueueCallback.h",
++        "android/frameworks/sensorservice/BnSensorManager.h",
++        "android/frameworks/sensorservice/BpDirectReportChannel.h",
++        "android/frameworks/sensorservice/BpEventQueue.h",
++        "android/frameworks/sensorservice/BpEventQueueCallback.h",
++        "android/frameworks/sensorservice/BpSensorManager.h",
++        "android/frameworks/sensorservice/IDirectReportChannel.cpp",
++        "android/frameworks/sensorservice/IDirectReportChannel.h",
++        "android/frameworks/sensorservice/IEventQueue.cpp",
++        "android/frameworks/sensorservice/IEventQueue.h",
++        "android/frameworks/sensorservice/IEventQueueCallback.cpp",
++        "android/frameworks/sensorservice/IEventQueueCallback.h",
++        "android/frameworks/sensorservice/ISensorManager.cpp",
++        "android/frameworks/sensorservice/ISensorManager.h",
++        "android/hardware/common/Ashmem.cpp",
++        "android/hardware/common/Ashmem.h",
++        "android/hardware/common/BnAshmem.h",
++        "android/hardware/common/BpAshmem.h",
++        "android/hardware/sensors/BnSensorInfo.h",
++        "android/hardware/sensors/BpSensorInfo.h",
++        "android/hardware/sensors/SensorInfo.cpp",
++        "android/hardware/sensors/SensorInfo.h",
++    ],
++}
++
++cc_library_shared {
++    name: "libsensorserviceaidl",
++    srcs: [
++        "Interfaces.cpp",
++        "SensorEventParcel.cpp",
++        "SensorManagerAidl.cpp",
++    ],
++    generated_headers: ["libsensorserviceaidl_gen"],
++    cflags: [
++        "-Wall",
++        "-Werror",
++    ],
++    shared_libs: [
++        "android.frameworks.sensorservice@1.0",
++        "android.hardware.sensors@1.0",
++        "libbinder",
++        "libcutils",
++        "libhidlbase",
++        "libutils",
++    ],
++    export_include_dirs: ["include"],
++    local_include_dirs: ["include/sensorserviceaidl"],
++    vintf_fragments: ["android.frameworks.sensorservice-aidl.xml"],
++}
+diff --git a/services/sensorservice/aidl/Interfaces.cpp b/services/sensorservice/aidl/Interfaces.cpp
+new file mode 100644
+index 0000000..26f5df9
+--- /dev/null
++++ b/services/sensorservice/aidl/Interfaces.cpp
+@@ -0,0 +1,6 @@
++#include <android/frameworks/sensorservice/IDirectReportChannel.cpp>
++#include <android/frameworks/sensorservice/IEventQueue.cpp>
++#include <android/frameworks/sensorservice/IEventQueueCallback.cpp>
++#include <android/frameworks/sensorservice/ISensorManager.cpp>
++#include <android/hardware/common/Ashmem.cpp>
++#include <android/hardware/sensors/SensorInfo.cpp>
+diff --git a/services/sensorservice/aidl/SensorEventParcel.cpp b/services/sensorservice/aidl/SensorEventParcel.cpp
+new file mode 100644
+index 0000000..c1a7669
+--- /dev/null
++++ b/services/sensorservice/aidl/SensorEventParcel.cpp
+@@ -0,0 +1,208 @@
++#include <SensorEventParcel.h>
++
++#include <functional>
++#include <vector>
++
++namespace android::hardware::sensors
++{
++namespace
++{
++using V1_0::SensorType;
++
++enum Tag : int32_t
++{
++    vec3,
++    vec4,
++    uncal,
++    meta,
++    scalar,
++    stepCount,
++    heartRate,
++    pose6DOF,
++    dynamic,
++    additional,
++    data,
++};
++
++Tag tagFor(SensorType type)
++{
++    switch (static_cast<int32_t>(type))
++    {
++        case static_cast<int32_t>(SensorType::META_DATA): return meta;
++        case static_cast<int32_t>(SensorType::ACCELEROMETER):
++        case static_cast<int32_t>(SensorType::MAGNETIC_FIELD):
++        case static_cast<int32_t>(SensorType::ORIENTATION):
++        case static_cast<int32_t>(SensorType::GYROSCOPE):
++        case static_cast<int32_t>(SensorType::GRAVITY):
++        case static_cast<int32_t>(SensorType::LINEAR_ACCELERATION): return vec3;
++        case static_cast<int32_t>(SensorType::GAME_ROTATION_VECTOR): return vec4;
++        case static_cast<int32_t>(SensorType::MAGNETIC_FIELD_UNCALIBRATED):
++        case static_cast<int32_t>(SensorType::GYROSCOPE_UNCALIBRATED):
++        case static_cast<int32_t>(SensorType::ACCELEROMETER_UNCALIBRATED): return uncal;
++        case static_cast<int32_t>(SensorType::LIGHT):
++        case static_cast<int32_t>(SensorType::PRESSURE):
++        case static_cast<int32_t>(SensorType::PROXIMITY):
++        case static_cast<int32_t>(SensorType::RELATIVE_HUMIDITY):
++        case static_cast<int32_t>(SensorType::AMBIENT_TEMPERATURE):
++        case static_cast<int32_t>(SensorType::SIGNIFICANT_MOTION):
++        case static_cast<int32_t>(SensorType::STEP_DETECTOR):
++        case static_cast<int32_t>(SensorType::TILT_DETECTOR):
++        case static_cast<int32_t>(SensorType::WAKE_GESTURE):
++        case static_cast<int32_t>(SensorType::GLANCE_GESTURE):
++        case static_cast<int32_t>(SensorType::PICK_UP_GESTURE):
++        case static_cast<int32_t>(SensorType::WRIST_TILT_GESTURE):
++        case static_cast<int32_t>(SensorType::STATIONARY_DETECT):
++        case static_cast<int32_t>(SensorType::MOTION_DETECT):
++        case static_cast<int32_t>(SensorType::HEART_BEAT):
++        case static_cast<int32_t>(SensorType::LOW_LATENCY_OFFBODY_DETECT):
++        case static_cast<int32_t>(SensorType::DEVICE_ORIENTATION):
++        case 36: return scalar;
++        case static_cast<int32_t>(SensorType::STEP_COUNTER): return stepCount;
++        case static_cast<int32_t>(SensorType::HEART_RATE): return heartRate;
++        case static_cast<int32_t>(SensorType::POSE_6DOF): return pose6DOF;
++        case static_cast<int32_t>(SensorType::DYNAMIC_SENSOR_META): return dynamic;
++        case static_cast<int32_t>(SensorType::ADDITIONAL_INFO): return additional;
++        default: return data;
++    }
++}
++
++status_t writeNested(Parcel* parcel, const std::function<status_t()>& body)
++{
++    if (status_t status = parcel->writeInt32(1); status != OK)
++        return status;
++
++    size_t start = parcel->dataPosition();
++
++    if (status_t status = parcel->writeInt32(0); status != OK)
++        return status;
++
++    if (status_t status = body(); status != OK)
++        return status;
++
++    size_t end = parcel->dataPosition();
++    parcel->setDataPosition(start);
++    parcel->writeInt32(static_cast<int32_t>(end - start));
++    parcel->setDataPosition(end);
++
++    return OK;
++}
++
++status_t writeFloats(Parcel* parcel, const float* values, size_t count)
++{
++    for (size_t i = 0; i < count; i++)
++    {
++        if (status_t status = parcel->writeFloat(values[i]); status != OK)
++            return status;
++    }
++
++    return OK;
++}
++
++status_t writeFloatArray(Parcel* parcel, const float* values, size_t count)
++{
++    return parcel->writeFloatVector(std::vector<float>(values, values + count));
++}
++
++status_t writePayload(Parcel* parcel, const V1_0::Event& event)
++{
++    const V1_0::EventPayload& u = event.u;
++    Tag tag = tagFor(event.sensorType);
++
++    if (status_t status = parcel->writeInt32(tag); status != OK)
++        return status;
++
++    switch (tag)
++    {
++        case vec3:
++            return writeNested(parcel, [&]
++            {
++                if (status_t status = writeFloats(parcel, &u.vec3.x, 3); status != OK)
++                    return status;
++
++                return parcel->writeByte(static_cast<int8_t>(u.vec3.status));
++            });
++        case vec4: return writeNested(parcel, [&] { return writeFloats(parcel, &u.vec4.x, 4); });
++        case uncal: return writeNested(parcel, [&] { return writeFloats(parcel, &u.uncal.x, 6); });
++        case meta: return writeNested(parcel, [&] { return parcel->writeInt32(static_cast<int32_t>(u.meta.what)); });
++        case scalar: return parcel->writeFloat(u.scalar);
++        case stepCount: return parcel->writeInt64(static_cast<int64_t>(u.stepCount));
++        case heartRate:
++            return writeNested(parcel, [&]
++            {
++                if (status_t status = parcel->writeFloat(u.heartRate.bpm); status != OK)
++                    return status;
++
++                return parcel->writeByte(static_cast<int8_t>(u.heartRate.status));
++            });
++        case pose6DOF: return writeNested(parcel, [&] { return writeFloatArray(parcel, u.pose6DOF.data(), 15); });
++        case dynamic:
++            return writeNested(parcel, [&]
++            {
++                if (status_t status = parcel->writeBool(u.dynamic.connected); status != OK)
++                    return status;
++
++                if (status_t status = parcel->writeInt32(u.dynamic.sensorHandle); status != OK)
++                    return status;
++
++                return writeNested(parcel, [&]
++                {
++                    return parcel->writeByteVector(
++                        std::vector<uint8_t>(u.dynamic.uuid.data(), u.dynamic.uuid.data() + 16));
++                });
++            });
++        case additional:
++            return writeNested(parcel, [&]
++            {
++                const V1_0::AdditionalInfo& info = u.additional;
++
++                if (status_t status = parcel->writeInt32(static_cast<int32_t>(info.type)); status != OK)
++                    return status;
++
++                if (status_t status = parcel->writeInt32(info.serial); status != OK)
++                    return status;
++
++                if (status_t status = parcel->writeInt32(1); status != OK)
++                    return status;
++
++                if (status_t status = parcel->writeInt32(1); status != OK)
++                    return status;
++
++                return writeNested(parcel, [&] { return writeFloatArray(parcel, info.u.data_float.data(), 14); });
++            });
++        case data: return writeNested(parcel, [&] { return writeFloatArray(parcel, u.data.data(), 16); });
++    }
++
++    return BAD_VALUE;
++}
++}
++
++status_t Event::writeToParcel(Parcel* parcel) const
++{
++    size_t start = parcel->dataPosition();
++
++    if (status_t status = parcel->writeInt32(0); status != OK)
++        return status;
++
++    if (status_t status = parcel->writeInt64(event.timestamp); status != OK)
++        return status;
++
++    if (status_t status = parcel->writeInt32(event.sensorHandle); status != OK)
++        return status;
++
++    if (status_t status = parcel->writeInt32(static_cast<int32_t>(event.sensorType)); status != OK)
++        return status;
++
++    if (status_t status = parcel->writeInt32(1); status != OK)
++        return status;
++
++    if (status_t status = writePayload(parcel, event); status != OK)
++        return status;
++
++    size_t end = parcel->dataPosition();
++    parcel->setDataPosition(start);
++    parcel->writeInt32(static_cast<int32_t>(end - start));
++    parcel->setDataPosition(end);
++
++    return OK;
++}
++}
+diff --git a/services/sensorservice/aidl/SensorManagerAidl.cpp b/services/sensorservice/aidl/SensorManagerAidl.cpp
+new file mode 100644
+index 0000000..f1b1c4d
+--- /dev/null
++++ b/services/sensorservice/aidl/SensorManagerAidl.cpp
+@@ -0,0 +1,214 @@
++#include <SensorManagerAidl.h>
++
++#include <android/frameworks/sensorservice/BnDirectReportChannel.h>
++#include <android/frameworks/sensorservice/BnEventQueue.h>
++#include <android/frameworks/sensorservice/BnSensorManager.h>
++#include <android/frameworks/sensorservice/IEventQueueCallback.h>
++#include <cutils/native_handle.h>
++
++#include <functional>
++
++#include <unistd.h>
++
++namespace android::frameworks::sensorservice
++{
++namespace
++{
++using binder::Status;
++using hardware::hidl_handle;
++using hardware::hidl_memory;
++using hardware::Return;
++using hardware::Void;
++using hardware::sensors::SensorInfo;
++
++Status toStatus(V1_0::Result result)
++{
++    if (result == V1_0::Result::OK)
++        return Status::ok();
++
++    return Status::fromServiceSpecificError(static_cast<int32_t>(result));
++}
++
++SensorInfo toAidl(const hardware::sensors::V1_0::SensorInfo& info)
++{
++    SensorInfo out;
++    out.sensorHandle = info.sensorHandle;
++    out.name = String16(info.name.c_str());
++    out.vendor = String16(info.vendor.c_str());
++    out.version = info.version;
++    out.type = static_cast<int32_t>(info.type);
++    out.typeAsString = String16(info.typeAsString.c_str());
++    out.maxRange = info.maxRange;
++    out.resolution = info.resolution;
++    out.power = info.power;
++    out.minDelayUs = info.minDelay;
++    out.fifoReservedEventCount = static_cast<int32_t>(info.fifoReservedEventCount);
++    out.fifoMaxEventCount = static_cast<int32_t>(info.fifoMaxEventCount);
++    out.requiredPermission = String16(info.requiredPermission.c_str());
++    out.maxDelayUs = info.maxDelay;
++    out.flags = static_cast<int32_t>(info.flags);
++
++    return out;
++}
++
++hidl_handle ownedHandle(int fd)
++{
++    native_handle_t* handle = native_handle_create(1, 0);
++    handle->data[0] = dup(fd);
++
++    hidl_handle out;
++    out.setTo(handle, true);
++
++    return out;
++}
++
++using AidlEventQueueCallback = IEventQueueCallback;
++
++class EventQueueCallback : public V1_0::IEventQueueCallback
++{
++  public:
++    explicit EventQueueCallback(const sp<AidlEventQueueCallback>& callback) : _callback(callback) {}
++
++    Return<void> onEvent(const hardware::sensors::V1_0::Event& event) override
++    {
++        hardware::sensors::Event parcel;
++        parcel.event = event;
++        _callback->onEvent(parcel);
++
++        return Void();
++    }
++
++  private:
++    sp<AidlEventQueueCallback> _callback;
++};
++
++class EventQueue : public BnEventQueue
++{
++  public:
++    explicit EventQueue(const sp<V1_0::IEventQueue>& queue) : _queue(queue) {}
++
++    Status disableSensor(int32_t sensorHandle) override { return toStatus(_queue->disableSensor(sensorHandle)); }
++
++    Status enableSensor(int32_t sensorHandle, int32_t samplingPeriodUs, int64_t maxBatchReportLatencyUs) override
++    {
++        return toStatus(_queue->enableSensor(sensorHandle, samplingPeriodUs, maxBatchReportLatencyUs));
++    }
++
++  private:
++    sp<V1_0::IEventQueue> _queue;
++};
++
++class DirectReportChannel : public BnDirectReportChannel
++{
++  public:
++    explicit DirectReportChannel(const sp<V1_0::IDirectReportChannel>& channel) : _channel(channel) {}
++
++    Status configure(int32_t sensorHandle, int32_t rate, int32_t* token) override
++    {
++        V1_0::Result result = V1_0::Result::UNKNOWN_ERROR;
++        _channel->configure(sensorHandle, static_cast<hardware::sensors::V1_0::RateLevel>(rate),
++                            [&](int32_t value, V1_0::Result r)
++                            {
++                                *token = value;
++                                result = r;
++                            });
++
++        return toStatus(result);
++    }
++
++  private:
++    sp<V1_0::IDirectReportChannel> _channel;
++};
++
++class SensorManager : public BnSensorManager
++{
++  public:
++    explicit SensorManager(const sp<V1_0::ISensorManager>& manager) : _manager(manager) {}
++
++    Status createAshmemDirectChannel(const hardware::common::Ashmem& mem, int64_t size,
++                                     sp<IDirectReportChannel>* channel) override
++    {
++        hidl_memory memory("ashmem", ownedHandle(mem.fd.get()), static_cast<size_t>(mem.size));
++        V1_0::Result result = V1_0::Result::UNKNOWN_ERROR;
++        _manager->createAshmemDirectChannel(memory, static_cast<uint64_t>(size), channelCallback(channel, &result));
++
++        return toStatus(result);
++    }
++
++    Status createEventQueue(const sp<IEventQueueCallback>& callback, sp<IEventQueue>* queue) override
++    {
++        V1_0::Result result = V1_0::Result::UNKNOWN_ERROR;
++        _manager->createEventQueue(new EventQueueCallback(callback),
++                                   [&](const sp<V1_0::IEventQueue>& value, V1_0::Result r)
++                                   {
++                                       if (r == V1_0::Result::OK)
++                                           *queue = new EventQueue(value);
++
++                                       result = r;
++                                   });
++
++        return toStatus(result);
++    }
++
++    Status createGrallocDirectChannel(const os::ParcelFileDescriptor& buffer, int64_t size,
++                                      sp<IDirectReportChannel>* channel) override
++    {
++        V1_0::Result result = V1_0::Result::UNKNOWN_ERROR;
++        _manager->createGrallocDirectChannel(ownedHandle(buffer.get()), static_cast<uint64_t>(size),
++                                             channelCallback(channel, &result));
++
++        return toStatus(result);
++    }
++
++    Status getDefaultSensor(int32_t type, SensorInfo* sensor) override
++    {
++        V1_0::Result result = V1_0::Result::UNKNOWN_ERROR;
++        _manager->getDefaultSensor(static_cast<hardware::sensors::V1_0::SensorType>(type),
++                                   [&](const hardware::sensors::V1_0::SensorInfo& info, V1_0::Result r)
++                                   {
++                                       if (r == V1_0::Result::OK)
++                                           *sensor = toAidl(info);
++
++                                       result = r;
++                                   });
++
++        return toStatus(result);
++    }
++
++    Status getSensorList(std::vector<SensorInfo>* sensors) override
++    {
++        V1_0::Result result = V1_0::Result::UNKNOWN_ERROR;
++        _manager->getSensorList(
++            [&](const hardware::hidl_vec<hardware::sensors::V1_0::SensorInfo>& list, V1_0::Result r)
++            {
++                for (const auto& info : list)
++                    sensors->push_back(toAidl(info));
++
++                result = r;
++            });
++
++        return toStatus(result);
++    }
++
++  private:
++    sp<V1_0::ISensorManager> _manager;
++
++    static std::function<void(const sp<V1_0::IDirectReportChannel>&, V1_0::Result)> channelCallback(
++        sp<IDirectReportChannel>* channel, V1_0::Result* result)
++    {
++        return [channel, result](const sp<V1_0::IDirectReportChannel>& value, V1_0::Result r)
++        {
++            if (r == V1_0::Result::OK)
++                *channel = new DirectReportChannel(value);
++
++            *result = r;
++        };
++    }
++};
++}
++
++sp<IBinder> createAidlSensorManager(const sp<V1_0::ISensorManager>& manager)
++{
++    return new SensorManager(manager);
++}
++}
+diff --git a/services/sensorservice/aidl/android.frameworks.sensorservice-aidl.xml b/services/sensorservice/aidl/android.frameworks.sensorservice-aidl.xml
+new file mode 100644
+index 0000000..50b0914
+--- /dev/null
++++ b/services/sensorservice/aidl/android.frameworks.sensorservice-aidl.xml
+@@ -0,0 +1,9 @@
++<manifest version="1.0" type="framework">
++    <hal format="aidl">
++        <name>android.frameworks.sensorservice</name>
++        <interface>
++            <name>ISensorManager</name>
++            <instance>default</instance>
++        </interface>
++    </hal>
++</manifest>
+diff --git a/services/sensorservice/aidl/android/frameworks/sensorservice/IDirectReportChannel.aidl b/services/sensorservice/aidl/android/frameworks/sensorservice/IDirectReportChannel.aidl
+new file mode 100644
+index 0000000..74d1c42
+--- /dev/null
++++ b/services/sensorservice/aidl/android/frameworks/sensorservice/IDirectReportChannel.aidl
+@@ -0,0 +1,5 @@
++package android.frameworks.sensorservice;
++
++interface IDirectReportChannel {
++    int configure(in int sensorHandle, in int rate);
++}
+diff --git a/services/sensorservice/aidl/android/frameworks/sensorservice/IEventQueue.aidl b/services/sensorservice/aidl/android/frameworks/sensorservice/IEventQueue.aidl
+new file mode 100644
+index 0000000..f765ac4
+--- /dev/null
++++ b/services/sensorservice/aidl/android/frameworks/sensorservice/IEventQueue.aidl
+@@ -0,0 +1,6 @@
++package android.frameworks.sensorservice;
++
++interface IEventQueue {
++    void disableSensor(in int sensorHandle);
++    void enableSensor(in int sensorHandle, in int samplingPeriodUs, in long maxBatchReportLatencyUs);
++}
+diff --git a/services/sensorservice/aidl/android/frameworks/sensorservice/IEventQueueCallback.aidl b/services/sensorservice/aidl/android/frameworks/sensorservice/IEventQueueCallback.aidl
+new file mode 100644
+index 0000000..d849a33
+--- /dev/null
++++ b/services/sensorservice/aidl/android/frameworks/sensorservice/IEventQueueCallback.aidl
+@@ -0,0 +1,7 @@
++package android.frameworks.sensorservice;
++
++import android.hardware.sensors.Event;
++
++interface IEventQueueCallback {
++    oneway void onEvent(in Event event);
++}
+diff --git a/services/sensorservice/aidl/android/frameworks/sensorservice/ISensorManager.aidl b/services/sensorservice/aidl/android/frameworks/sensorservice/ISensorManager.aidl
+new file mode 100644
+index 0000000..059b670
+--- /dev/null
++++ b/services/sensorservice/aidl/android/frameworks/sensorservice/ISensorManager.aidl
+@@ -0,0 +1,15 @@
++package android.frameworks.sensorservice;
++
++import android.frameworks.sensorservice.IDirectReportChannel;
++import android.frameworks.sensorservice.IEventQueue;
++import android.frameworks.sensorservice.IEventQueueCallback;
++import android.hardware.common.Ashmem;
++import android.hardware.sensors.SensorInfo;
++
++interface ISensorManager {
++    IDirectReportChannel createAshmemDirectChannel(in Ashmem mem, in long size);
++    IEventQueue createEventQueue(in IEventQueueCallback callback);
++    IDirectReportChannel createGrallocDirectChannel(in ParcelFileDescriptor buffer, in long size);
++    SensorInfo getDefaultSensor(in int type);
++    SensorInfo[] getSensorList();
++}
+diff --git a/services/sensorservice/aidl/android/hardware/common/Ashmem.aidl b/services/sensorservice/aidl/android/hardware/common/Ashmem.aidl
+new file mode 100644
+index 0000000..7f96464
+--- /dev/null
++++ b/services/sensorservice/aidl/android/hardware/common/Ashmem.aidl
+@@ -0,0 +1,6 @@
++package android.hardware.common;
++
++parcelable Ashmem {
++    ParcelFileDescriptor fd;
++    long size;
++}
+diff --git a/services/sensorservice/aidl/android/hardware/sensors/Event.aidl b/services/sensorservice/aidl/android/hardware/sensors/Event.aidl
+new file mode 100644
+index 0000000..0b75bca
+--- /dev/null
++++ b/services/sensorservice/aidl/android/hardware/sensors/Event.aidl
+@@ -0,0 +1,3 @@
++package android.hardware.sensors;
++
++parcelable Event cpp_header "SensorEventParcel.h";
+diff --git a/services/sensorservice/aidl/android/hardware/sensors/SensorInfo.aidl b/services/sensorservice/aidl/android/hardware/sensors/SensorInfo.aidl
+new file mode 100644
+index 0000000..c13e951
+--- /dev/null
++++ b/services/sensorservice/aidl/android/hardware/sensors/SensorInfo.aidl
+@@ -0,0 +1,19 @@
++package android.hardware.sensors;
++
++parcelable SensorInfo {
++    int sensorHandle;
++    String name;
++    String vendor;
++    int version;
++    int type;
++    String typeAsString;
++    float maxRange;
++    float resolution;
++    float power;
++    int minDelayUs;
++    int fifoReservedEventCount;
++    int fifoMaxEventCount;
++    String requiredPermission;
++    int maxDelayUs;
++    int flags;
++}
+diff --git a/services/sensorservice/aidl/include/sensorserviceaidl/SensorEventParcel.h b/services/sensorservice/aidl/include/sensorserviceaidl/SensorEventParcel.h
+new file mode 100644
+index 0000000..3dbd69b
+--- /dev/null
++++ b/services/sensorservice/aidl/include/sensorserviceaidl/SensorEventParcel.h
+@@ -0,0 +1,17 @@
++#pragma once
++
++#include <android/hardware/sensors/1.0/types.h>
++#include <binder/Parcel.h>
++#include <binder/Parcelable.h>
++
++namespace android::hardware::sensors
++{
++class Event : public Parcelable
++{
++  public:
++    V1_0::Event event;
++
++    status_t readFromParcel(const Parcel*) override { return INVALID_OPERATION; }
++    status_t writeToParcel(Parcel* parcel) const override;
++};
++}
+diff --git a/services/sensorservice/aidl/include/sensorserviceaidl/SensorManagerAidl.h b/services/sensorservice/aidl/include/sensorserviceaidl/SensorManagerAidl.h
+new file mode 100644
+index 0000000..0776636
+--- /dev/null
++++ b/services/sensorservice/aidl/include/sensorserviceaidl/SensorManagerAidl.h
+@@ -0,0 +1,9 @@
++#pragma once
++
++#include <android/frameworks/sensorservice/1.0/ISensorManager.h>
++#include <binder/IBinder.h>
++
++namespace android::frameworks::sensorservice
++{
++sp<IBinder> createAidlSensorManager(const sp<V1_0::ISensorManager>& manager);
++}
+diff --git a/services/surfaceflinger/Android.bp b/services/surfaceflinger/Android.bp
+index 14eb7cf..4681e8f 100644
+--- a/services/surfaceflinger/Android.bp
++++ b/services/surfaceflinger/Android.bp
+@@ -72,6 +72,7 @@ cc_defaults {
+         },
+     },
+     static_libs: [
++        "libcomposer3_compat",
+         "libcompositionengine",
+         "libperfetto_client_experimental",
+         "librenderengine",
+@@ -144,6 +145,7 @@ filegroup {
+         "ContainerLayer.cpp",
+         "DisplayDevice.cpp",
+         "DisplayHardware/ComposerHal.cpp",
++        "DisplayHardware/Composer3.cpp",
+         "DisplayHardware/DisplayIdentification.cpp",
+         "DisplayHardware/FramebufferSurface.cpp",
+         "DisplayHardware/HWC2.cpp",
+diff --git a/services/surfaceflinger/DisplayHardware/Composer3.cpp b/services/surfaceflinger/DisplayHardware/Composer3.cpp
+new file mode 100644
+index 0000000..71da67d
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/Composer3.cpp
+@@ -0,0 +1,874 @@
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wconversion"
++#include <android/hardware/graphics/composer3/BnComposerCallback.h>
++#include <android/hardware/graphics/composer3/IComposer.h>
++#include <android/hardware/graphics/composer3/IComposerClient.h>
++#include <binder/IServiceManager.h>
++#include <gui/BufferQueue.h>
++#include <inttypes.h>
++#include <log/log.h>
++#include <utils/String8.h>
++
++#include "ComposerHal.h"
++#pragma clang diagnostic pop
++
++namespace android::Hwc2
++{
++namespace
++{
++namespace c3 = hardware::graphics::composer3;
++using base::unique_fd;
++using binder::Status;
++
++Error asError(const Status& status)
++{
++    if (status.isOk())
++        return Error::NONE;
++
++    if (status.exceptionCode() == Status::EX_SERVICE_SPECIFIC)
++        return static_cast<Error>(status.serviceSpecificErrorCode());
++
++    ALOGE("Composer3 transaction failed: %s", status.toString8().c_str());
++
++    return Error::NO_RESOURCES;
++}
++
++VsyncPeriodChangeTimeline timeline(const c3::VsyncPeriodChangeTimeline& value)
++{
++    return {value.newVsyncAppliedTimeNanos, value.refreshRequired, value.refreshTimeNanos};
++}
++
++class Callback final : public c3::BnComposerCallback
++{
++  public:
++    explicit Callback(const sp<Hwc2::IComposerCallback>& callback) : _callback(callback) {}
++
++    status_t onTransact(uint32_t code, const Parcel& data, Parcel* reply, uint32_t flags) override
++    {
++        if (code != IBinder::LAST_CALL_TRANSACTION)
++            return BnComposerCallback::onTransact(code, data, reply, flags);
++
++        if (!data.checkInterface(this) || !reply)
++            return BAD_VALUE;
++
++        status_t status = reply->writeNoException();
++
++        return status == OK ? reply->writeInt32(1) : status;
++    }
++
++    Status onHotplug(int64_t display, bool connected) override
++    {
++        ALOGI("Composer3 hotplug display %" PRId64 " connected %d", display, connected);
++        using Connection = V2_1::IComposerCallback::Connection;
++        _callback->onHotplug(uint64_t(display), connected ? Connection::CONNECTED : Connection::DISCONNECTED);
++
++        return Status::ok();
++    }
++
++    Status onRefresh(int64_t display) override
++    {
++        _callback->onRefresh(uint64_t(display));
++
++        return Status::ok();
++    }
++
++    Status onVsync(int64_t display, int64_t timestamp, int32_t period) override
++    {
++        _callback->onVsync_2_4(uint64_t(display), timestamp, uint32_t(period));
++
++        return Status::ok();
++    }
++
++    Status onVsyncPeriodTimingChanged(int64_t display, const c3::VsyncPeriodChangeTimeline& value) override
++    {
++        _callback->onVsyncPeriodTimingChanged(uint64_t(display), timeline(value));
++
++        return Status::ok();
++    }
++
++    Status onSeamlessPossible(int64_t display) override
++    {
++        _callback->onSeamlessPossible(uint64_t(display));
++
++        return Status::ok();
++    }
++
++    Status onVsyncIdle(int64_t) override { return Status::ok(); }
++
++  private:
++    sp<Hwc2::IComposerCallback> _callback;
++};
++
++template <typename T>
++T& allocate(std::unique_ptr<T>& field)
++{
++    field = std::make_unique<T>();
++
++    return *field;
++}
++
++template <typename T, typename U>
++void copyRect(T& dst, const U& src)
++{
++    dst.left = src.left;
++    dst.top = src.top;
++    dst.right = src.right;
++    dst.bottom = src.bottom;
++}
++
++template <typename T>
++void copyRects(T& dst, const std::vector<IComposerClient::Rect>& src)
++{
++    auto& rects = allocate(dst);
++    rects.resize(src.size());
++
++    for (size_t i = 0; i < src.size(); ++i)
++        copyRect(allocate(rects[i]), src[i]);
++}
++
++bool copyHandle(c3::NativeHandle& dst, const native_handle_t* src)
++{
++    for (int i = 0; i < src->numFds; ++i)
++    {
++        unique_fd fd(dup(src->data[i]));
++        if (fd.get() < 0)
++            return false;
++
++        dst.fds.emplace_back(std::move(fd));
++    }
++
++    dst.ints.assign(src->data + src->numFds, src->data + src->numFds + src->numInts);
++
++    return true;
++}
++
++Error setBuffer(c3::Buffer& buffer, uint32_t slot, const native_handle_t* handle, int fence)
++{
++    buffer.slot = int32_t(slot);
++
++    if (fence >= 0)
++        allocate(buffer.fence).reset(unique_fd(fence));
++
++    if (handle && !copyHandle(allocate(buffer.handle), handle))
++        return Error::NO_RESOURCES;
++
++    return Error::NONE;
++}
++
++template <typename T>
++void convert(const std::vector<int32_t>& src, std::vector<T>* dst)
++{
++    dst->clear();
++
++    for (auto value : src)
++        dst->push_back(static_cast<T>(value));
++}
++
++struct Results
++{
++    std::vector<c3::ChangedCompositionLayer> changes;
++    c3::DisplayRequest requests;
++    unique_fd presentFence;
++    std::vector<c3::ReleaseLayer> releases;
++    IComposerClient::ClientTargetProperty target{PixelFormat::RGBA_8888, Dataspace::UNKNOWN};
++};
++
++class Composer3 final : public Composer
++{
++  public:
++    Composer3(const sp<c3::IComposer>& service, const sp<c3::IComposerClient>& client)
++        : _service(service), _client(client)
++    {}
++
++    std::vector<IComposer::Capability> getCapabilities() override
++    {
++        std::vector<int32_t> values;
++        std::vector<IComposer::Capability> caps;
++
++        if (_service->getCapabilities(&values).isOk())
++            convert(values, &caps);
++
++        return caps;
++    }
++
++    std::string dumpDebugInfo() override { return "AIDL Composer3"; }
++
++    void registerCallback(const sp<IComposerCallback>& callback) override
++    {
++        auto status = _client->registerCallback(new Callback(callback));
++        ALOGE_IF(!status.isOk(), "Composer3 callback registration: %s", status.toString8().c_str());
++    }
++
++    bool isRemote() override { return IInterface::asBinder(_client)->remoteBinder() != nullptr; }
++    bool isUsingVrComposer() const override { return false; }
++    bool isVsyncPeriodSwitchSupported() override { return true; }
++    void resetCommands() override { _commands.clear(); }
++
++    Error executeCommands() override
++    {
++        if (_commands.empty())
++            return Error::NONE;
++
++        std::vector<c3::CommandResultPayload> payloads;
++        auto status = _client->executeCommands(_commands, &payloads);
++        _commands.clear();
++
++        if (!status.isOk())
++            return asError(status);
++
++        Error error = Error::NONE;
++
++        for (auto& payload : payloads)
++        {
++            std::visit(
++                [&](auto& result)
++                {
++                    using T = std::decay_t<decltype(result)>;
++
++                    if constexpr (std::is_same_v<T, c3::CommandError>)
++                    {
++                        ALOGE("Composer3 command %d failed: %d", result.commandIndex, result.errorCode);
++                        error = static_cast<Error>(result.errorCode);
++                    }
++                    else
++                    {
++                        auto& out = _results[Display(result.display)];
++
++                        if constexpr (std::is_same_v<T, c3::ChangedCompositionTypes>)
++                        {
++                            out.changes = std::move(result.layers);
++                        }
++                        else if constexpr (std::is_same_v<T, c3::DisplayRequest>)
++                        {
++                            out.requests = std::move(result);
++                        }
++                        else if constexpr (std::is_same_v<T, c3::PresentFence>)
++                        {
++                            out.presentFence = result.fence.release();
++                        }
++                        else if constexpr (std::is_same_v<T, c3::ReleaseFences>)
++                        {
++                            out.releases = std::move(result.layers);
++                        }
++                        else if constexpr (std::is_same_v<T, c3::ClientTargetPropertyWithBrightness>)
++                        {
++                            out.target.pixelFormat = PixelFormat(result.clientTargetProperty.pixelFormat);
++                            out.target.dataspace = Dataspace(result.clientTargetProperty.dataspace);
++                        }
++                    }
++                },
++                payload.value);
++        }
++
++        return error;
++    }
++
++    uint32_t getMaxVirtualDisplayCount() override
++    {
++        int32_t count = 0;
++
++        return _client->getMaxVirtualDisplayCount(&count).isOk() ? uint32_t(count) : 0;
++    }
++
++    Error createVirtualDisplay(uint32_t width, uint32_t height, PixelFormat* format, Display* outDisplay) override
++    {
++        c3::VirtualDisplay value;
++        auto status = _client->createVirtualDisplay(int32_t(width), int32_t(height), int32_t(*format),
++                                                    BufferQueue::NUM_BUFFER_SLOTS, &value);
++
++        if (status.isOk())
++        {
++            *format = PixelFormat(value.format);
++            *outDisplay = Display(value.display);
++        }
++
++        return asError(status);
++    }
++
++    Error destroyVirtualDisplay(Display display) override
++    {
++        _results.erase(display);
++
++        return asError(_client->destroyVirtualDisplay(int64_t(display)));
++    }
++
++    Error acceptDisplayChanges(Display display) override
++    {
++        command(display).acceptDisplayChanges = true;
++
++        return Error::NONE;
++    }
++
++    Error createLayer(Display display, Layer* outLayer) override
++    {
++        int64_t id;
++        auto status = _client->createLayer(int64_t(display), BufferQueue::NUM_BUFFER_SLOTS, &id);
++        if (status.isOk())
++            *outLayer = Layer(id);
++
++        return asError(status);
++    }
++
++    Error destroyLayer(Display display, Layer layer) override
++    {
++        return asError(_client->destroyLayer(int64_t(display), int64_t(layer)));
++    }
++
++    Error getActiveConfig(Display display, Config* outConfig) override
++    {
++        int32_t id;
++        auto status = _client->getActiveConfig(int64_t(display), &id);
++        if (status.isOk())
++            *outConfig = Config(id);
++
++        return asError(status);
++    }
++
++    Error getChangedCompositionTypes(Display display, std::vector<Layer>* outLayers,
++                                     std::vector<IComposerClient::Composition>* outTypes) override
++    {
++        for (const auto& change : _results[display].changes)
++        {
++            outLayers->push_back(Layer(change.layer));
++            outTypes->push_back(IComposerClient::Composition(change.composition));
++        }
++
++        return Error::NONE;
++    }
++
++    Error getDisplayAttribute(Display display, Config config, IComposerClient::Attribute attribute,
++                              int32_t* outValue) override
++    {
++        return asError(_client->getDisplayAttribute(int64_t(display), int32_t(config), int32_t(attribute), outValue));
++    }
++
++    Error getDisplayName(Display display, std::string* outName) override
++    {
++        String16 name;
++        auto status = _client->getDisplayName(int64_t(display), &name);
++        if (status.isOk())
++            *outName = String8(name).c_str();
++
++        return asError(status);
++    }
++
++    Error getDisplayRequests(Display display, uint32_t* outDisplayRequestMask, std::vector<Layer>* outLayers,
++                             std::vector<uint32_t>* outLayerRequestMasks) override
++    {
++        const auto& requests = _results[display].requests;
++        *outDisplayRequestMask = uint32_t(requests.mask);
++
++        for (const auto& request : requests.layerRequests)
++        {
++            outLayers->push_back(Layer(request.layer));
++            outLayerRequestMasks->push_back(uint32_t(request.mask));
++        }
++
++        return Error::NONE;
++    }
++
++    Error getDozeSupport(Display display, bool* outSupport) override
++    {
++        std::vector<DisplayCapability> caps;
++        auto error = getDisplayCapabilities(display, &caps);
++        *outSupport = std::find(caps.begin(), caps.end(), DisplayCapability::DOZE) != caps.end();
++
++        return error;
++    }
++
++    Error getHdrCapabilities(Display display, std::vector<Hdr>* outTypes, float* outMaxLuminance,
++                             float* outMaxAverageLuminance, float* outMinLuminance) override
++    {
++        c3::HdrCapabilities caps;
++        auto status = _client->getHdrCapabilities(int64_t(display), &caps);
++        if (!status.isOk())
++            return asError(status);
++
++        convert(caps.types, outTypes);
++        *outMaxLuminance = caps.maxLuminance;
++        *outMaxAverageLuminance = caps.maxAverageLuminance;
++        *outMinLuminance = caps.minLuminance;
++
++        return Error::NONE;
++    }
++
++    Error getReleaseFences(Display display, std::vector<Layer>* outLayers, std::vector<int>* outReleaseFences) override
++    {
++        auto& releases = _results[display].releases;
++
++        for (auto& item : releases)
++        {
++            outLayers->push_back(Layer(item.layer));
++            outReleaseFences->push_back(item.fence.release().release());
++        }
++
++        releases.clear();
++
++        return Error::NONE;
++    }
++
++    Error presentDisplay(Display display, int* outPresentFence) override
++    {
++        command(display).presentDisplay = true;
++
++        auto error = executeCommands();
++        *outPresentFence = _results[display].presentFence.release();
++
++        return error;
++    }
++
++    Error setActiveConfig(Display display, Config config) override
++    {
++        return asError(_client->setActiveConfig(int64_t(display), int32_t(config)));
++    }
++
++    Error setClientTarget(Display display, uint32_t slot, const sp<GraphicBuffer>& target, int acquireFence,
++                          Dataspace dataspace, const std::vector<IComposerClient::Rect>& damage) override
++    {
++        auto& value = allocate(command(display).clientTarget);
++        value.dataspace = int32_t(dataspace);
++        value.damage.resize(damage.size());
++
++        for (size_t i = 0; i < damage.size(); ++i)
++            copyRect(value.damage[i], damage[i]);
++
++        return setBuffer(value.buffer, slot, target ? target->handle : nullptr, acquireFence);
++    }
++
++    Error setColorMode(Display display, ColorMode mode, RenderIntent renderIntent) override
++    {
++        return asError(_client->setColorMode(int64_t(display), int32_t(mode), int32_t(renderIntent)));
++    }
++
++    Error setColorTransform(Display display, const float* matrix, ColorTransform) override
++    {
++        allocate(command(display).colorTransformMatrix).assign(matrix, matrix + 16);
++
++        return Error::NONE;
++    }
++
++    Error setOutputBuffer(Display display, const native_handle_t* buffer, int releaseFence) override
++    {
++        int fd = releaseFence < 0 ? -1 : dup(releaseFence);
++        if (releaseFence >= 0 && fd < 0)
++            return Error::NO_RESOURCES;
++
++        return setBuffer(allocate(command(display).virtualDisplayOutputBuffer), 0, buffer, fd);
++    }
++
++    Error setPowerMode(Display display, IComposerClient::PowerMode mode) override
++    {
++        return asError(_client->setPowerMode(int64_t(display), int32_t(mode)));
++    }
++
++    Error setVsyncEnabled(Display display, IComposerClient::Vsync enabled) override
++    {
++        return asError(_client->setVsyncEnabled(int64_t(display), enabled == IComposerClient::Vsync::ENABLE));
++    }
++
++    Error setClientTargetSlotCount(Display display) override
++    {
++        return asError(_client->setClientTargetSlotCount(int64_t(display), BufferQueue::NUM_BUFFER_SLOTS));
++    }
++
++    Error validateDisplay(Display display, uint32_t* outNumTypes, uint32_t* outNumRequests) override
++    {
++        _results.erase(display);
++        command(display).validateDisplay = true;
++
++        auto error = executeCommands();
++        *outNumTypes = static_cast<uint32_t>(_results[display].changes.size());
++        *outNumRequests = static_cast<uint32_t>(_results[display].requests.layerRequests.size());
++
++        return error;
++    }
++
++    Error presentOrValidateDisplay(Display display, uint32_t* outNumTypes, uint32_t* outNumRequests,
++                                   int* outPresentFence, uint32_t* state) override
++    {
++        *state = 0;
++        *outPresentFence = -1;
++
++        return validateDisplay(display, outNumTypes, outNumRequests);
++    }
++
++    Error setCursorPosition(Display display, Layer layer, int32_t x, int32_t y) override
++    {
++        auto& position = allocate(layerCommand(display, layer).cursorPosition);
++        position.x = x;
++        position.y = y;
++
++        return Error::NONE;
++    }
++
++    Error setLayerBuffer(Display display, Layer layer, uint32_t slot, const sp<GraphicBuffer>& buffer,
++                         int acquireFence) override
++    {
++        return setBuffer(allocate(layerCommand(display, layer).buffer), slot, buffer ? buffer->handle : nullptr,
++                         acquireFence);
++    }
++
++    Error setLayerSurfaceDamage(Display display, Layer layer, const std::vector<IComposerClient::Rect>& damage) override
++    {
++        copyRects(layerCommand(display, layer).damage, damage);
++
++        return Error::NONE;
++    }
++
++    Error setLayerBlendMode(Display display, Layer layer, IComposerClient::BlendMode mode) override
++    {
++        allocate(layerCommand(display, layer).blendMode).blendMode = int32_t(mode);
++
++        return Error::NONE;
++    }
++
++    Error setLayerColor(Display display, Layer layer, const IComposerClient::Color& color) override
++    {
++        auto& dst = allocate(layerCommand(display, layer).color);
++        dst.r = color.r / 255.f;
++        dst.g = color.g / 255.f;
++        dst.b = color.b / 255.f;
++        dst.a = color.a / 255.f;
++
++        return Error::NONE;
++    }
++
++    Error setLayerCompositionType(Display display, Layer layer, IComposerClient::Composition type) override
++    {
++        allocate(layerCommand(display, layer).composition).composition = int32_t(type);
++
++        return Error::NONE;
++    }
++
++    Error setLayerDataspace(Display display, Layer layer, Dataspace dataspace) override
++    {
++        allocate(layerCommand(display, layer).dataspace).dataspace = int32_t(dataspace);
++
++        return Error::NONE;
++    }
++
++    Error setLayerDisplayFrame(Display display, Layer layer, const IComposerClient::Rect& frame) override
++    {
++        copyRect(allocate(layerCommand(display, layer).displayFrame), frame);
++
++        return Error::NONE;
++    }
++
++    Error setLayerPlaneAlpha(Display display, Layer layer, float alpha) override
++    {
++        allocate(layerCommand(display, layer).planeAlpha).alpha = alpha;
++
++        return Error::NONE;
++    }
++
++    Error setLayerSidebandStream(Display display, Layer layer, const native_handle_t* stream) override
++    {
++        if (!stream)
++            return Error::UNSUPPORTED;
++
++        return copyHandle(allocate(layerCommand(display, layer).sidebandStream), stream) ? Error::NONE
++                                                                                         : Error::NO_RESOURCES;
++    }
++
++    Error setLayerSourceCrop(Display display, Layer layer, const IComposerClient::FRect& crop) override
++    {
++        copyRect(allocate(layerCommand(display, layer).sourceCrop), crop);
++
++        return Error::NONE;
++    }
++
++    Error setLayerTransform(Display display, Layer layer, Transform transform) override
++    {
++        allocate(layerCommand(display, layer).transform).transform = int32_t(transform);
++
++        return Error::NONE;
++    }
++
++    Error setLayerVisibleRegion(Display display, Layer layer,
++                                const std::vector<IComposerClient::Rect>& visible) override
++    {
++        copyRects(layerCommand(display, layer).visibleRegion, visible);
++
++        return Error::NONE;
++    }
++
++    Error setLayerZOrder(Display display, Layer layer, uint32_t z) override
++    {
++        allocate(layerCommand(display, layer).z).z = int32_t(z);
++
++        return Error::NONE;
++    }
++
++    Error setLayerInfo(Display, Layer, uint32_t, uint32_t) override { return Error::UNSUPPORTED; }
++
++    Error setLayerPerFrameMetadata(Display display, Layer layer,
++                                   const std::vector<IComposerClient::PerFrameMetadata>& perFrameMetadatas) override
++    {
++        auto& dst = allocate(layerCommand(display, layer).perFrameMetadata);
++
++        for (const auto& item : perFrameMetadatas)
++        {
++            auto& value = allocate(dst.emplace_back());
++            value.key = int32_t(item.key);
++            value.value = item.value;
++        }
++
++        return Error::NONE;
++    }
++
++    std::vector<IComposerClient::PerFrameMetadataKey> getPerFrameMetadataKeys(Display display) override
++    {
++        std::vector<int32_t> values;
++        std::vector<PerFrameMetadataKey> keys;
++
++        if (_client->getPerFrameMetadataKeys(int64_t(display), &values).isOk())
++            convert(values, &keys);
++
++        return keys;
++    }
++
++    Error getDataspaceSaturationMatrix(Dataspace dataspace, mat4* outMatrix) override
++    {
++        std::vector<float> values;
++        auto status = _client->getDataspaceSaturationMatrix(int32_t(dataspace), &values);
++        if (!status.isOk())
++            return asError(status);
++
++        if (values.size() != 16)
++            return Error::BAD_PARAMETER;
++
++        *outMatrix = mat4(static_cast<const float*>(values.data()));
++
++        return Error::NONE;
++    }
++
++    Error getDisplayIdentificationData(Display display, uint8_t* outPort, std::vector<uint8_t>* outData) override
++    {
++        c3::DisplayIdentification value;
++        auto status = _client->getDisplayIdentificationData(int64_t(display), &value);
++        if (status.isOk())
++        {
++            *outPort = uint8_t(value.port);
++            *outData = std::move(value.data);
++        }
++
++        return asError(status);
++    }
++
++    Error setLayerColorTransform(Display display, Layer layer, const float* matrix) override
++    {
++        allocate(layerCommand(display, layer).colorTransform).assign(matrix, matrix + 16);
++
++        return Error::NONE;
++    }
++
++    Error getDisplayedContentSamplingAttributes(Display, PixelFormat*, Dataspace*, uint8_t*) override
++    {
++        return Error::UNSUPPORTED;
++    }
++
++    Error setDisplayContentSamplingEnabled(Display, bool, uint8_t, uint64_t) override { return Error::UNSUPPORTED; }
++
++    Error getDisplayedContentSample(Display, uint64_t, uint64_t, DisplayedFrameStats*) override
++    {
++        return Error::UNSUPPORTED;
++    }
++
++    Error setLayerPerFrameMetadataBlobs(Display display, Layer layer,
++                                        const std::vector<PerFrameMetadataBlob>& metadata) override
++    {
++        auto& dst = allocate(layerCommand(display, layer).perFrameMetadataBlob);
++
++        for (const auto& item : metadata)
++        {
++            auto& value = allocate(dst.emplace_back());
++            value.key = int32_t(item.key);
++            value.blob.assign(item.blob.begin(), item.blob.end());
++        }
++
++        return Error::NONE;
++    }
++
++    Error setDisplayBrightness(Display display, float brightness) override
++    {
++        auto& value = allocate(command(display).brightness);
++        value.brightness = brightness;
++        value.brightnessNits = -1.f;
++
++        return executeCommands();
++    }
++
++    V2_4::Error getDisplayConnectionType(Display display, IComposerClient::DisplayConnectionType* outType) override
++    {
++        int32_t value;
++        auto status = _client->getDisplayConnectionType(int64_t(display), &value);
++        if (status.isOk())
++            *outType = IComposerClient::DisplayConnectionType(value);
++
++        return V2_4::Error(asError(status));
++    }
++
++    V2_4::Error getDisplayVsyncPeriod(Display display, VsyncPeriodNanos* outVsyncPeriod) override
++    {
++        int32_t period;
++        auto status = _client->getDisplayVsyncPeriod(int64_t(display), &period);
++        if (status.isOk())
++            *outVsyncPeriod = VsyncPeriodNanos(period);
++
++        return V2_4::Error(asError(status));
++    }
++
++    V2_4::Error setActiveConfigWithConstraints(
++        Display display, Config config,
++        const IComposerClient::VsyncPeriodChangeConstraints& vsyncPeriodChangeConstraints,
++        VsyncPeriodChangeTimeline* outTimeline) override
++    {
++        c3::VsyncPeriodChangeConstraints constraints;
++        constraints.desiredTimeNanos = vsyncPeriodChangeConstraints.desiredTimeNanos;
++        constraints.seamlessRequired = vsyncPeriodChangeConstraints.seamlessRequired;
++
++        c3::VsyncPeriodChangeTimeline value;
++        auto status = _client->setActiveConfigWithConstraints(int64_t(display), int32_t(config), constraints, &value);
++        if (status.isOk())
++            *outTimeline = timeline(value);
++
++        return V2_4::Error(asError(status));
++    }
++
++    V2_4::Error setAutoLowLatencyMode(Display displayId, bool on) override
++    {
++        return V2_4::Error(asError(_client->setAutoLowLatencyMode(int64_t(displayId), on)));
++    }
++
++    V2_4::Error setContentType(Display displayId, IComposerClient::ContentType contentType) override
++    {
++        return V2_4::Error(asError(_client->setContentType(int64_t(displayId), int32_t(contentType))));
++    }
++
++    V2_4::Error setLayerGenericMetadata(Display, Layer, const std::string&, bool, const std::vector<uint8_t>&) override
++    {
++        return V2_4::Error::UNSUPPORTED;
++    }
++
++    V2_4::Error getLayerGenericMetadataKeys(std::vector<IComposerClient::LayerGenericMetadataKey>* outKeys) override
++    {
++        outKeys->clear();
++
++        return V2_4::Error::NONE;
++    }
++
++    Error getClientTargetProperty(Display display,
++                                  IComposerClient::ClientTargetProperty* outClientTargetProperty) override
++    {
++        *outClientTargetProperty = _results[display].target;
++
++        return Error::NONE;
++    }
++
++    Error getColorModes(Display display, std::vector<ColorMode>* outModes) override
++    {
++        std::vector<int32_t> values;
++        auto status = _client->getColorModes(int64_t(display), &values);
++        if (status.isOk())
++            convert(values, outModes);
++
++        return asError(status);
++    }
++
++    Error getDisplayConfigs(Display display, std::vector<Config>* outConfigs) override
++    {
++        std::vector<int32_t> values;
++        auto status = _client->getDisplayConfigs(int64_t(display), &values);
++        if (status.isOk())
++            convert(values, outConfigs);
++
++        return asError(status);
++    }
++
++    Error getDisplayCapabilities(Display display, std::vector<DisplayCapability>* outCapabilities) override
++    {
++        std::vector<int32_t> values;
++        auto status = _client->getDisplayCapabilities(int64_t(display), &values);
++        if (status.isOk())
++            convert(values, outCapabilities);
++
++        return asError(status);
++    }
++
++    Error getRenderIntents(Display display, ColorMode colorMode, std::vector<RenderIntent>* outRenderIntents) override
++    {
++        std::vector<int32_t> values;
++        auto status = _client->getRenderIntents(int64_t(display), int32_t(colorMode), &values);
++        if (status.isOk())
++            convert(values, outRenderIntents);
++
++        return asError(status);
++    }
++
++    V2_4::Error getSupportedContentTypes(Display displayId,
++                                         std::vector<IComposerClient::ContentType>* outSupportedContentTypes) override
++    {
++        std::vector<int32_t> values;
++        auto status = _client->getSupportedContentTypes(int64_t(displayId), &values);
++        if (status.isOk())
++            convert(values, outSupportedContentTypes);
++
++        return V2_4::Error(asError(status));
++    }
++
++  private:
++    c3::DisplayCommand& command(Display display)
++    {
++        for (auto& command : _commands)
++        {
++            if (static_cast<Display>(command.display) == display)
++                return command;
++        }
++
++        auto& value = _commands.emplace_back();
++        value.display = int64_t(display);
++
++        return value;
++    }
++
++    c3::LayerCommand& layerCommand(Display display, Layer layer)
++    {
++        auto& layers = command(display).layers;
++
++        if (layers.empty() || static_cast<Layer>(layers.back().layer) != layer)
++            layers.emplace_back().layer = int64_t(layer);
++
++        return layers.back();
++    }
++
++    sp<c3::IComposer> _service;
++    sp<c3::IComposerClient> _client;
++    std::vector<c3::DisplayCommand> _commands;
++    std::unordered_map<Display, Results> _results;
++};
++
++} // namespace
++
++std::unique_ptr<Composer> createComposer3()
++{
++    auto service = interface_cast<c3::IComposer>(
++        defaultServiceManager()->getService(String16("android.hardware.graphics.composer3.IComposer/default")));
++
++    if (!service)
++        return nullptr;
++
++    sp<c3::IComposerClient> client;
++    auto status = service->createClient(&client);
++    if (!status.isOk() || !client)
++    {
++        ALOGE("Composer3 createClient failed: %s", status.toString8().c_str());
++
++        return nullptr;
++    }
++
++    ALOGI("Connected to Composer3");
++
++    return std::make_unique<Composer3>(service, client);
++}
++
++} // namespace android::Hwc2
+diff --git a/services/surfaceflinger/DisplayHardware/ComposerHal.h b/services/surfaceflinger/DisplayHardware/ComposerHal.h
+index 00ef782..25bb56b 100644
+--- a/services/surfaceflinger/DisplayHardware/ComposerHal.h
++++ b/services/surfaceflinger/DisplayHardware/ComposerHal.h
+@@ -244,6 +244,8 @@ public:
+             Display display, IComposerClient::ClientTargetProperty* outClientTargetProperty) = 0;
+ };
+ 
++std::unique_ptr<Composer> createComposer3();
++
+ namespace impl {
+ 
+ class CommandReader : public CommandReaderBase {
+diff --git a/services/surfaceflinger/DisplayHardware/HWComposer.cpp b/services/surfaceflinger/DisplayHardware/HWComposer.cpp
+index 7a2f0f3..c47b5fc 100644
+--- a/services/surfaceflinger/DisplayHardware/HWComposer.cpp
++++ b/services/surfaceflinger/DisplayHardware/HWComposer.cpp
+@@ -25,6 +25,7 @@
+ #define ATRACE_TAG ATRACE_TAG_GRAPHICS
+ 
+ #include "HWComposer.h"
++#include <android-base/properties.h>
+ 
+ #include <compositionengine/Output.h>
+ #include <compositionengine/OutputLayer.h>
+@@ -146,10 +147,16 @@ namespace impl {
+ HWComposer::HWComposer(std::unique_ptr<Hwc2::Composer> composer) : mComposer(std::move(composer)) {
+ }
+ 
+-HWComposer::HWComposer(const std::string& composerServiceName)
+-      : mComposer(std::make_unique<Hwc2::impl::Composer>(composerServiceName)) {
++static std::unique_ptr<Hwc2::Composer> createComposer(const std::string& serviceName) {
++    if (serviceName == "default" && base::GetProperty("ro.product.vendor.device", "") == "shiba") {
++        if (auto composer = Hwc2::createComposer3()) return composer;
++    }
++    return std::make_unique<Hwc2::impl::Composer>(serviceName);
+ }
+ 
++HWComposer::HWComposer(const std::string& composerServiceName)
++      : HWComposer(createComposer(composerServiceName)) {}
++
+ HWComposer::~HWComposer() {
+     mDisplayData.clear();
+ }
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/Android.bp b/services/surfaceflinger/DisplayHardware/aidl/Android.bp
+new file mode 100644
+index 0000000..4291575
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/Android.bp
+@@ -0,0 +1,44 @@
++genrule {
++    name: "composer3_callback",
++    tools: ["aidl"],
++    srcs: [
++        "android/hardware/graphics/composer3/IComposerCallback.aidl",
++        "android/hardware/graphics/composer3/VsyncPeriodChangeTimeline.aidl",
++    ],
++    cmd: "$(location aidl) --lang=cpp --structured --stability=vintf " +
++        "-Iframeworks/native/services/surfaceflinger/DisplayHardware/aidl " +
++        "-o $(genDir) -h $(genDir) $(in)",
++    out: [
++        "android/hardware/graphics/composer3/IComposerCallback.cpp",
++        "android/hardware/graphics/composer3/IComposerCallback.h",
++        "android/hardware/graphics/composer3/BnComposerCallback.h",
++        "android/hardware/graphics/composer3/BpComposerCallback.h",
++        "android/hardware/graphics/composer3/VsyncPeriodChangeTimeline.cpp",
++        "android/hardware/graphics/composer3/VsyncPeriodChangeTimeline.h",
++        "android/hardware/graphics/composer3/BnVsyncPeriodChangeTimeline.h",
++        "android/hardware/graphics/composer3/BpVsyncPeriodChangeTimeline.h",
++    ],
++}
++
++cc_library_static {
++    name: "libcomposer3_compat",
++    srcs: [
++        "android/**/*.aidl",
++        "CommandResultPayload.cpp",
++        "ComposerCallback.cpp",
++    ],
++    exclude_srcs: [
++        "android/hardware/graphics/composer3/CommandResultPayload.aidl",
++        "android/hardware/graphics/composer3/IComposerCallback.aidl",
++        "android/hardware/graphics/composer3/VsyncPeriodChangeTimeline.aidl",
++    ],
++    generated_headers: ["composer3_callback"],
++    export_generated_headers: ["composer3_callback"],
++    aidl: {
++        export_aidl_headers: true,
++        local_include_dirs: ["."],
++    },
++    export_include_dirs: ["."],
++    shared_libs: ["libbinder", "libutils"],
++    cpp_std: "c++17",
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/CommandResultPayload.cpp b/services/surfaceflinger/DisplayHardware/aidl/CommandResultPayload.cpp
+new file mode 100644
+index 0000000..add639f
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/CommandResultPayload.cpp
+@@ -0,0 +1,36 @@
++#include "CommandResultPayload.h"
++
++#include <binder/Parcel.h>
++
++namespace android::hardware::graphics::composer3
++{
++status_t CommandResultPayload::readFromParcel(const Parcel* parcel)
++{
++    int32_t tag;
++    status_t status = parcel->readInt32(&tag);
++    if (status != OK)
++        return status;
++
++    switch (tag)
++    {
++        case 0: return parcel->readParcelable(&value.emplace<0>());
++        case 1: return parcel->readParcelable(&value.emplace<1>());
++        case 2: return parcel->readParcelable(&value.emplace<2>());
++        case 3: return parcel->readParcelable(&value.emplace<3>());
++        case 4: return parcel->readParcelable(&value.emplace<4>());
++        case 5: return parcel->readParcelable(&value.emplace<5>());
++        case 6: return parcel->readParcelable(&value.emplace<6>());
++        default: return BAD_VALUE;
++    }
++}
++
++status_t CommandResultPayload::writeToParcel(Parcel* parcel) const
++{
++    status_t status = parcel->writeInt32(value.index());
++    if (status != OK)
++        return status;
++
++    return std::visit([&](const auto& data) { return parcel->writeParcelable(data); }, value);
++}
++
++} // namespace android::hardware::graphics::composer3
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/CommandResultPayload.h b/services/surfaceflinger/DisplayHardware/aidl/CommandResultPayload.h
+new file mode 100644
+index 0000000..2951d2a
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/CommandResultPayload.h
+@@ -0,0 +1,26 @@
++#pragma once
++
++#include <android/hardware/graphics/composer3/ChangedCompositionTypes.h>
++#include <android/hardware/graphics/composer3/ClientTargetPropertyWithBrightness.h>
++#include <android/hardware/graphics/composer3/CommandError.h>
++#include <android/hardware/graphics/composer3/DisplayRequest.h>
++#include <android/hardware/graphics/composer3/PresentFence.h>
++#include <android/hardware/graphics/composer3/PresentOrValidate.h>
++#include <android/hardware/graphics/composer3/ReleaseFences.h>
++#include <binder/Parcelable.h>
++#include <variant>
++
++namespace android::hardware::graphics::composer3
++{
++class CommandResultPayload : public Parcelable
++{
++  public:
++    status_t readFromParcel(const Parcel* parcel) override;
++    status_t writeToParcel(Parcel* parcel) const override;
++
++    std::variant<CommandError, ChangedCompositionTypes, DisplayRequest, PresentFence, ReleaseFences, PresentOrValidate,
++                 ClientTargetPropertyWithBrightness>
++        value;
++};
++
++} // namespace android::hardware::graphics::composer3
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/ComposerCallback.cpp b/services/surfaceflinger/DisplayHardware/aidl/ComposerCallback.cpp
+new file mode 100644
+index 0000000..5c5e70e
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/ComposerCallback.cpp
+@@ -0,0 +1,2 @@
++#include <android/hardware/graphics/composer3/IComposerCallback.cpp>
++#include <android/hardware/graphics/composer3/VsyncPeriodChangeTimeline.cpp>
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/Buffer.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/Buffer.aidl
+new file mode 100644
+index 0000000..b266d17
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/Buffer.aidl
+@@ -0,0 +1,22 @@
++/**
++ * Copyright (c) 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++parcelable Buffer {
++  int slot;
++  @nullable android.hardware.graphics.composer3.NativeHandle handle;
++  @nullable ParcelFileDescriptor fence;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ChangedCompositionLayer.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ChangedCompositionLayer.aidl
+new file mode 100644
+index 0000000..5ae472f
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ChangedCompositionLayer.aidl
+@@ -0,0 +1,21 @@
++/**
++ * Copyright (c) 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++parcelable ChangedCompositionLayer {
++  long layer;
++  int composition;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ChangedCompositionTypes.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ChangedCompositionTypes.aidl
+new file mode 100644
+index 0000000..786f89d
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ChangedCompositionTypes.aidl
+@@ -0,0 +1,21 @@
++/**
++ * Copyright (c) 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++parcelable ChangedCompositionTypes {
++  long display;
++  android.hardware.graphics.composer3.ChangedCompositionLayer[] layers;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ClientTarget.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ClientTarget.aidl
+new file mode 100644
+index 0000000..58cf307
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ClientTarget.aidl
+@@ -0,0 +1,22 @@
++/**
++ * Copyright (c) 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++parcelable ClientTarget {
++  android.hardware.graphics.composer3.Buffer buffer;
++  int dataspace;
++  android.hardware.graphics.composer3.Rect[] damage;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ClientTargetProperty.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ClientTargetProperty.aidl
+new file mode 100644
+index 0000000..7de70a6
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ClientTargetProperty.aidl
+@@ -0,0 +1,21 @@
++/**
++ * Copyright (c) 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++parcelable ClientTargetProperty {
++  int pixelFormat;
++  int dataspace;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ClientTargetPropertyWithBrightness.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ClientTargetPropertyWithBrightness.aidl
+new file mode 100644
+index 0000000..5bf777a
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ClientTargetPropertyWithBrightness.aidl
+@@ -0,0 +1,23 @@
++/**
++ * Copyright (c) 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++parcelable ClientTargetPropertyWithBrightness {
++  long display;
++  android.hardware.graphics.composer3.ClientTargetProperty clientTargetProperty;
++  float brightness;
++  int dimmingStage;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ClockMonotonicTimestamp.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ClockMonotonicTimestamp.aidl
+new file mode 100644
+index 0000000..376e04e
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ClockMonotonicTimestamp.aidl
+@@ -0,0 +1,20 @@
++/**
++ * Copyright (c) 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++parcelable ClockMonotonicTimestamp {
++  long timestampNanos;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/Color.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/Color.aidl
+new file mode 100644
+index 0000000..c1f8778
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/Color.aidl
+@@ -0,0 +1,23 @@
++/**
++ * Copyright (c) 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++parcelable Color {
++  float r;
++  float g;
++  float b;
++  float a;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/CommandError.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/CommandError.aidl
+new file mode 100644
+index 0000000..671d532
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/CommandError.aidl
+@@ -0,0 +1,21 @@
++/**
++ * Copyright (c) 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++parcelable CommandError {
++  int commandIndex;
++  int errorCode;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/CommandResultPayload.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/CommandResultPayload.aidl
+new file mode 100644
+index 0000000..eee49f9
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/CommandResultPayload.aidl
+@@ -0,0 +1,18 @@
++/**
++ * Copyright (c) 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++parcelable CommandResultPayload cpp_header "CommandResultPayload.h";
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/DisplayBrightness.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/DisplayBrightness.aidl
+new file mode 100644
+index 0000000..64faec4
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/DisplayBrightness.aidl
+@@ -0,0 +1,21 @@
++/**
++ * Copyright 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++parcelable DisplayBrightness {
++  float brightness;
++  float brightnessNits;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/DisplayCommand.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/DisplayCommand.aidl
+new file mode 100644
+index 0000000..44c9ed9
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/DisplayCommand.aidl
+@@ -0,0 +1,30 @@
++/**
++ * Copyright (c) 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++parcelable DisplayCommand {
++  long display;
++  android.hardware.graphics.composer3.LayerCommand[] layers;
++  @nullable float[] colorTransformMatrix;
++  @nullable android.hardware.graphics.composer3.DisplayBrightness brightness;
++  @nullable android.hardware.graphics.composer3.ClientTarget clientTarget;
++  @nullable android.hardware.graphics.composer3.Buffer virtualDisplayOutputBuffer;
++  @nullable android.hardware.graphics.composer3.ClockMonotonicTimestamp expectedPresentTime;
++  boolean validateDisplay;
++  boolean acceptDisplayChanges;
++  boolean presentDisplay;
++  boolean presentOrValidateDisplay;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/DisplayIdentification.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/DisplayIdentification.aidl
+new file mode 100644
+index 0000000..ac1abc3
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/DisplayIdentification.aidl
+@@ -0,0 +1,21 @@
++/**
++ * Copyright (c) 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++parcelable DisplayIdentification {
++  byte port;
++  byte[] data;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/DisplayRequest.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/DisplayRequest.aidl
+new file mode 100644
+index 0000000..a6c339f
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/DisplayRequest.aidl
+@@ -0,0 +1,22 @@
++/**
++ * Copyright (c) 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++parcelable DisplayRequest {
++  long display;
++  int mask;
++  android.hardware.graphics.composer3.LayerRequest[] layerRequests;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/FRect.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/FRect.aidl
+new file mode 100644
+index 0000000..9d3e36f
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/FRect.aidl
+@@ -0,0 +1,23 @@
++/**
++ * Copyright (c) 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++parcelable FRect {
++    float left;
++    float top;
++    float right;
++    float bottom;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/HdrCapabilities.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/HdrCapabilities.aidl
+new file mode 100644
+index 0000000..31f45d5
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/HdrCapabilities.aidl
+@@ -0,0 +1,23 @@
++/**
++ * Copyright (c) 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++parcelable HdrCapabilities {
++  int[] types;
++  float maxLuminance;
++  float maxAverageLuminance;
++  float minLuminance;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/IComposer.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/IComposer.aidl
+new file mode 100644
+index 0000000..0be0943
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/IComposer.aidl
+@@ -0,0 +1,22 @@
++/**
++ * Copyright (c) 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++interface IComposer {
++  android.hardware.graphics.composer3.IComposerClient createClient();
++  int[] getCapabilities();
++  const int EX_NO_RESOURCES = 6;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/IComposerCallback.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/IComposerCallback.aidl
+new file mode 100644
+index 0000000..0a307c1
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/IComposerCallback.aidl
+@@ -0,0 +1,26 @@
++/**
++ * Copyright (c) 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++@VintfStability
++interface IComposerCallback {
++  void onHotplug(long display, boolean connected);
++  oneway void onRefresh(long display);
++  oneway void onSeamlessPossible(long display);
++  oneway void onVsync(long display, long timestamp, int vsyncPeriodNanos);
++  oneway void onVsyncPeriodTimingChanged(long display, in android.hardware.graphics.composer3.VsyncPeriodChangeTimeline updatedTimeline);
++  oneway void onVsyncIdle(long display);
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/IComposerClient.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/IComposerClient.aidl
+new file mode 100644
+index 0000000..56eeac3
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/IComposerClient.aidl
+@@ -0,0 +1,59 @@
++/**
++ * Copyright (c) 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++interface IComposerClient {
++  long createLayer(long display, int bufferSlotCount) = 0;
++  android.hardware.graphics.composer3.VirtualDisplay createVirtualDisplay(int width, int height, int formatHint, int outputBufferSlotCount) = 1;
++  void destroyLayer(long display, long layer) = 2;
++  void destroyVirtualDisplay(long display) = 3;
++  android.hardware.graphics.composer3.CommandResultPayload[] executeCommands(in android.hardware.graphics.composer3.DisplayCommand[] commands) = 4;
++  int getActiveConfig(long display) = 5;
++  int[] getColorModes(long display) = 6;
++  float[] getDataspaceSaturationMatrix(int dataspace) = 7;
++  int getDisplayAttribute(long display, int config, int attribute) = 8;
++  int[] getDisplayCapabilities(long display) = 9;
++  int[] getDisplayConfigs(long display) = 10;
++  int getDisplayConnectionType(long display) = 11;
++  android.hardware.graphics.composer3.DisplayIdentification getDisplayIdentificationData(long display) = 12;
++  String getDisplayName(long display) = 13;
++  int getDisplayVsyncPeriod(long display) = 14;
++  android.hardware.graphics.composer3.HdrCapabilities getHdrCapabilities(long display) = 18;
++  int getMaxVirtualDisplayCount() = 19;
++  int[] getPerFrameMetadataKeys(long display) = 20;
++  int[] getRenderIntents(long display, int mode) = 23;
++  int[] getSupportedContentTypes(long display) = 24;
++  void registerCallback(in android.hardware.graphics.composer3.IComposerCallback callback) = 26;
++  void setActiveConfig(long display, int config) = 27;
++  android.hardware.graphics.composer3.VsyncPeriodChangeTimeline setActiveConfigWithConstraints(long display, int config, in android.hardware.graphics.composer3.VsyncPeriodChangeConstraints vsyncPeriodChangeConstraints) = 28;
++  void setAutoLowLatencyMode(long display, boolean on) = 32;
++  void setClientTargetSlotCount(long display, int clientTargetSlotCount) = 33;
++  void setColorMode(long display, int mode, int intent) = 34;
++  void setContentType(long display, int type) = 35;
++  void setPowerMode(long display, int mode) = 37;
++  void setVsyncEnabled(long display, boolean enabled) = 39;
++  const int EX_BAD_CONFIG = 1;
++  const int EX_BAD_DISPLAY = 2;
++  const int EX_BAD_LAYER = 3;
++  const int EX_BAD_PARAMETER = 4;
++  const int EX_RESERVED = 5;
++  const int EX_NO_RESOURCES = 6;
++  const int EX_NOT_VALIDATED = 7;
++  const int EX_UNSUPPORTED = 8;
++  const int EX_SEAMLESS_NOT_ALLOWED = 9;
++  const int EX_SEAMLESS_NOT_POSSIBLE = 10;
++  const int INVALID_CONFIGURATION = 2147483647;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/LayerBrightness.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/LayerBrightness.aidl
+new file mode 100644
+index 0000000..3dfe35a
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/LayerBrightness.aidl
+@@ -0,0 +1,20 @@
++/**
++ * Copyright (c) 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++parcelable LayerBrightness {
++  float brightness;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/LayerCommand.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/LayerCommand.aidl
+new file mode 100644
+index 0000000..a26f64f
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/LayerCommand.aidl
+@@ -0,0 +1,39 @@
++/**
++ * Copyright (c) 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++parcelable LayerCommand {
++  long layer;
++  @nullable android.hardware.graphics.composer3.Point cursorPosition;
++  @nullable android.hardware.graphics.composer3.Buffer buffer;
++  @nullable android.hardware.graphics.composer3.Rect[] damage;
++  @nullable android.hardware.graphics.composer3.ParcelableBlendMode blendMode;
++  @nullable android.hardware.graphics.composer3.Color color;
++  @nullable android.hardware.graphics.composer3.ParcelableComposition composition;
++  @nullable android.hardware.graphics.composer3.ParcelableDataspace dataspace;
++  @nullable android.hardware.graphics.composer3.Rect displayFrame;
++  @nullable android.hardware.graphics.composer3.PlaneAlpha planeAlpha;
++  @nullable android.hardware.graphics.composer3.NativeHandle sidebandStream;
++  @nullable android.hardware.graphics.composer3.FRect sourceCrop;
++  @nullable android.hardware.graphics.composer3.ParcelableTransform transform;
++  @nullable android.hardware.graphics.composer3.Rect[] visibleRegion;
++  @nullable android.hardware.graphics.composer3.ZOrder z;
++  @nullable float[] colorTransform;
++  @nullable android.hardware.graphics.composer3.LayerBrightness brightness;
++  @nullable android.hardware.graphics.composer3.PerFrameMetadata[] perFrameMetadata;
++  @nullable android.hardware.graphics.composer3.PerFrameMetadataBlob[] perFrameMetadataBlob;
++  @nullable android.hardware.graphics.composer3.Rect[] blockingRegion;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/LayerRequest.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/LayerRequest.aidl
+new file mode 100644
+index 0000000..1cd23f0
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/LayerRequest.aidl
+@@ -0,0 +1,5 @@
++package android.hardware.graphics.composer3;
++parcelable LayerRequest {
++  long layer;
++  int mask;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/NativeHandle.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/NativeHandle.aidl
+new file mode 100644
+index 0000000..7edf136
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/NativeHandle.aidl
+@@ -0,0 +1,5 @@
++package android.hardware.graphics.composer3;
++parcelable NativeHandle {
++  ParcelFileDescriptor[] fds;
++  int[] ints;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ParcelableBlendMode.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ParcelableBlendMode.aidl
+new file mode 100644
+index 0000000..8ae30bb
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ParcelableBlendMode.aidl
+@@ -0,0 +1,20 @@
++/**
++ * Copyright (c) 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++parcelable ParcelableBlendMode {
++  int blendMode;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ParcelableComposition.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ParcelableComposition.aidl
+new file mode 100644
+index 0000000..3aac7f6
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ParcelableComposition.aidl
+@@ -0,0 +1,20 @@
++/**
++ * Copyright (c) 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++parcelable ParcelableComposition {
++  int composition;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ParcelableDataspace.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ParcelableDataspace.aidl
+new file mode 100644
+index 0000000..302c68c
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ParcelableDataspace.aidl
+@@ -0,0 +1,20 @@
++/**
++ * Copyright (c) 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++parcelable ParcelableDataspace {
++  int dataspace;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ParcelableTransform.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ParcelableTransform.aidl
+new file mode 100644
+index 0000000..3b12096
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ParcelableTransform.aidl
+@@ -0,0 +1,20 @@
++/**
++ * Copyright (c) 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++parcelable ParcelableTransform {
++  int transform;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/PerFrameMetadata.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/PerFrameMetadata.aidl
+new file mode 100644
+index 0000000..b7d11bf
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/PerFrameMetadata.aidl
+@@ -0,0 +1,21 @@
++/**
++ * Copyright (c) 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++parcelable PerFrameMetadata {
++  int key;
++  float value;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/PerFrameMetadataBlob.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/PerFrameMetadataBlob.aidl
+new file mode 100644
+index 0000000..248b61a
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/PerFrameMetadataBlob.aidl
+@@ -0,0 +1,21 @@
++/**
++ * Copyright (c) 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++parcelable PerFrameMetadataBlob {
++  int key;
++  byte[] blob;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/PlaneAlpha.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/PlaneAlpha.aidl
+new file mode 100644
+index 0000000..4f2ec23
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/PlaneAlpha.aidl
+@@ -0,0 +1,20 @@
++/**
++ * Copyright (c) 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++parcelable PlaneAlpha {
++  float alpha;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/Point.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/Point.aidl
+new file mode 100644
+index 0000000..51b49a8
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/Point.aidl
+@@ -0,0 +1,21 @@
++/**
++ * Copyright (c) 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++parcelable Point {
++    int x;
++    int y;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/PresentFence.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/PresentFence.aidl
+new file mode 100644
+index 0000000..53bd9d3
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/PresentFence.aidl
+@@ -0,0 +1,21 @@
++/**
++ * Copyright (c) 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++parcelable PresentFence {
++  long display;
++  ParcelFileDescriptor fence;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/PresentOrValidate.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/PresentOrValidate.aidl
+new file mode 100644
+index 0000000..554f0ef
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/PresentOrValidate.aidl
+@@ -0,0 +1,21 @@
++/**
++ * Copyright (c) 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++parcelable PresentOrValidate {
++  long display;
++  int result;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/Rect.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/Rect.aidl
+new file mode 100644
+index 0000000..4972fe0
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/Rect.aidl
+@@ -0,0 +1,23 @@
++/**
++ * Copyright (c) 2019, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++parcelable Rect {
++    int left;
++    int top;
++    int right;
++    int bottom;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ReleaseFences.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ReleaseFences.aidl
+new file mode 100644
+index 0000000..f16dc05
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ReleaseFences.aidl
+@@ -0,0 +1,21 @@
++/**
++ * Copyright (c) 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++parcelable ReleaseFences {
++  long display;
++  android.hardware.graphics.composer3.ReleaseLayer[] layers;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ReleaseLayer.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ReleaseLayer.aidl
+new file mode 100644
+index 0000000..945062d
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ReleaseLayer.aidl
+@@ -0,0 +1,5 @@
++package android.hardware.graphics.composer3;
++parcelable ReleaseLayer {
++  long layer;
++  ParcelFileDescriptor fence;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/VirtualDisplay.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/VirtualDisplay.aidl
+new file mode 100644
+index 0000000..acc2c53
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/VirtualDisplay.aidl
+@@ -0,0 +1,21 @@
++/**
++ * Copyright (c) 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++parcelable VirtualDisplay {
++  long display;
++  int format;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/VsyncPeriodChangeConstraints.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/VsyncPeriodChangeConstraints.aidl
+new file mode 100644
+index 0000000..9e2c395
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/VsyncPeriodChangeConstraints.aidl
+@@ -0,0 +1,21 @@
++/**
++ * Copyright (c) 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++parcelable VsyncPeriodChangeConstraints {
++  long desiredTimeNanos;
++  boolean seamlessRequired;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/VsyncPeriodChangeTimeline.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/VsyncPeriodChangeTimeline.aidl
+new file mode 100644
+index 0000000..01bf387
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/VsyncPeriodChangeTimeline.aidl
+@@ -0,0 +1,23 @@
++/**
++ * Copyright (c) 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++@VintfStability
++parcelable VsyncPeriodChangeTimeline {
++  long newVsyncAppliedTimeNanos;
++  boolean refreshRequired;
++  long refreshTimeNanos;
++}
+diff --git a/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ZOrder.aidl b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ZOrder.aidl
+new file mode 100644
+index 0000000..3fde583
+--- /dev/null
++++ b/services/surfaceflinger/DisplayHardware/aidl/android/hardware/graphics/composer3/ZOrder.aidl
+@@ -0,0 +1,20 @@
++/**
++ * Copyright (c) 2021, The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.graphics.composer3;
++parcelable ZOrder {
++  int z;
++}
+diff --git a/services/surfaceflinger/main_surfaceflinger.cpp b/services/surfaceflinger/main_surfaceflinger.cpp
+index 2b8424c..e50e626 100644
+--- a/services/surfaceflinger/main_surfaceflinger.cpp
++++ b/services/surfaceflinger/main_surfaceflinger.cpp
+@@ -33,6 +33,7 @@
+ #include <displayservice/DisplayService.h>
+ #include <errno.h>
+ #include <hidl/LegacySupport.h>
++#include <processgroup/processgroup.h>
+ #include <processgroup/sched_policy.h>
+ #include "SurfaceFlinger.h"
+ #include "SurfaceFlingerFactory.h"
+@@ -119,6 +120,10 @@ int main(int, char**) {
+         ALOGW("Couldn't set to SCHED_FIFO: %s", strerror(errno));
+     }
+ 
++    if (!SetTaskProfiles(0, {"SFMainPolicy"})) {
++        ALOGW("Failed to set SFMainPolicy: %s", strerror(errno));
++    }
++
+     // run surface flinger in this thread
+     flinger->run();
+ 

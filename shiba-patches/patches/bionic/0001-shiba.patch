@@ -1,0 +1,182 @@
+diff --git a/libc/Android.bp b/libc/Android.bp
+index ce71405..e32e2e0 100644
+--- a/libc/Android.bp
++++ b/libc/Android.bp
+@@ -1095,6 +1095,8 @@ cc_library_static {
+         "bionic/mbrtoc32.cpp",
+         "bionic/memmem.cpp",
+         "bionic/mempcpy.cpp",
++        "bionic/memset_explicit.cpp",
++        "bionic/shiba_compat.cpp",
+         "bionic/mkdir.cpp",
+         "bionic/mkfifo.cpp",
+         "bionic/mknod.cpp",
+diff --git a/libc/bionic/memset_explicit.cpp b/libc/bionic/memset_explicit.cpp
+new file mode 100644
+index 0000000..938bb66
+--- /dev/null
++++ b/libc/bionic/memset_explicit.cpp
+@@ -0,0 +1,36 @@
++/*
++ * Copyright (C) 2022 The Android Open Source Project
++ * All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ *  * Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ *  * Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in
++ *    the documentation and/or other materials provided with the
++ *    distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
++ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
++ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
++ * FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
++ * COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
++ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
++ * BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS
++ * OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED
++ * AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++ * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT
++ * OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
++ * SUCH DAMAGE.
++ */
++
++#include <string.h>
++
++extern "C" void* memset_explicit(void* __dst, int __ch, size_t __n) {
++  void* result = memset(__dst, __ch, __n);
++  // https://bugs.llvm.org/show_bug.cgi?id=15495
++  __asm__ __volatile__("" : : "r"(__dst) : "memory");
++  return result;
++}
+diff --git a/libc/bionic/shiba_compat.cpp b/libc/bionic/shiba_compat.cpp
+new file mode 100644
+index 0000000..aa1b347
+--- /dev/null
++++ b/libc/bionic/shiba_compat.cpp
+@@ -0,0 +1,74 @@
++#include <string.h>
++#include <sys/auxv.h>
++#include <sys/syscall.h>
++#include <sys/types.h>
++#include <unistd.h>
++#include <unwind.h>
++
++struct crash_detail_t;
++
++namespace
++{
++struct BacktraceState
++{
++    void** frames;
++    int size;
++    int count;
++};
++
++_Unwind_Reason_Code traceFunction(_Unwind_Context* context, void* arg)
++{
++    BacktraceState* state = static_cast<BacktraceState*>(arg);
++    uintptr_t ip = _Unwind_GetIP(context);
++    if (ip == 0)
++        return _URC_NO_REASON;
++
++    if (state->count >= state->size)
++        return _URC_END_OF_STACK;
++
++    state->frames[state->count++] = reinterpret_cast<void*>(ip);
++
++    return _URC_NO_REASON;
++}
++}
++
++extern "C" int backtrace(void** buffer, int size)
++{
++    if (buffer == nullptr || size <= 0)
++        return 0;
++
++    BacktraceState state = {buffer, size, 0};
++    _Unwind_Backtrace(traceFunction, &state);
++
++    return state.count;
++}
++
++extern "C" ssize_t copy_file_range(int fdIn, off64_t* offIn, int fdOut, off64_t* offOut, size_t length,
++                                   unsigned int flags)
++{
++    return syscall(__NR_copy_file_range, fdIn, offIn, fdOut, offOut, length, flags);
++}
++
++extern "C" int pidfd_open(pid_t pid, unsigned int flags)
++{
++    return syscall(__NR_pidfd_open, pid, flags);
++}
++
++extern "C" crash_detail_t* android_crash_detail_register(const void*, size_t, const void*, size_t)
++{
++    return nullptr;
++}
++
++extern "C" void android_crash_detail_unregister(crash_detail_t*) {}
++
++extern "C" const char* __scudo_default_options()
++{
++    auto* path = reinterpret_cast<const char*>(getauxval(AT_EXECFN));
++    if (!path)
++        return "";
++
++    bool vendor = !strncmp(path, "/vendor/", 8) || !strncmp(path, "/odm/", 5) ||
++                  (!strncmp(path, "/apex/", 6) && strncmp(path, "/apex/com.android.", 18));
++
++    return vendor ? "zero_contents=true" : "";
++}
+diff --git a/libc/kernel/uapi/linux/fscrypt.h b/libc/kernel/uapi/linux/fscrypt.h
+index f91ce85..5985d50 100644
+--- a/libc/kernel/uapi/linux/fscrypt.h
++++ b/libc/kernel/uapi/linux/fscrypt.h
+@@ -32,7 +32,8 @@
+ #define FSCRYPT_MODE_AES_128_CBC 5
+ #define FSCRYPT_MODE_AES_128_CTS 6
+ #define FSCRYPT_MODE_ADIANTUM 9
+-#define __FSCRYPT_MODE_MAX 9
++#define FSCRYPT_MODE_AES_256_HCTR2 10
++#define __FSCRYPT_MODE_MAX 10
+ #define FSCRYPT_POLICY_V1 0
+ #define FSCRYPT_KEY_DESCRIPTOR_SIZE 8
+ struct fscrypt_policy_v1 {
+diff --git a/libc/libc.map.txt b/libc/libc.map.txt
+index 4bfb8a2..8ad1f98 100644
+--- a/libc/libc.map.txt
++++ b/libc/libc.map.txt
+@@ -1550,6 +1550,28 @@ LIBC_R { # introduced=R
+     _Unwind_VRS_Set; # apex llndk arm
+ } LIBC_Q;
+ 
++LIBC_S { # introduced=31
++  global:
++    pidfd_open;
++} LIBC_R;
++
++LIBC_T { # introduced=33
++  global:
++    backtrace;
++} LIBC_S;
++
++LIBC_U { # introduced=34
++  global:
++    copy_file_range;
++    memset_explicit;
++} LIBC_T;
++
++LIBC_V { # introduced=35
++  global:
++    android_crash_detail_register;
++    android_crash_detail_unregister;
++} LIBC_U;
++
+ LIBC_PRIVATE {
+   global:
+     __accept4; # arm x86

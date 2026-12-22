@@ -1,0 +1,13 @@
+diff --git a/src/com/android/settings/connecteddevice/PreviouslyConnectedDevicePreferenceController.java b/src/com/android/settings/connecteddevice/PreviouslyConnectedDevicePreferenceController.java
+index 438a381..8a6f67d 100644
+--- a/src/com/android/settings/connecteddevice/PreviouslyConnectedDevicePreferenceController.java
++++ b/src/com/android/settings/connecteddevice/PreviouslyConnectedDevicePreferenceController.java
+@@ -144,7 +144,7 @@ public class PreviouslyConnectedDevicePreferenceController extends BasePreferenc
+ 
+     private void addPreference(int index, Preference preference) {
+         if (preference instanceof BluetoothDevicePreference) {
+-            if (mDevicesList.size() >= index) {
++            if (index >= 0 && index <= mDevicesList.size()) {
+                 mDevicesList.add(index, preference);
+             } else {
+                 mDevicesList.add(preference);

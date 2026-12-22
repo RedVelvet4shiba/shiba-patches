@@ -1,0 +1,551 @@
+diff --git a/packages/SystemUI/src/com/android/systemui/biometrics/AuthContainerView.java b/packages/SystemUI/src/com/android/systemui/biometrics/AuthContainerView.java
+index fd38a9c9..e1572bee 100644
+--- a/packages/SystemUI/src/com/android/systemui/biometrics/AuthContainerView.java
++++ b/packages/SystemUI/src/com/android/systemui/biometrics/AuthContainerView.java
+@@ -523,8 +523,9 @@ public class AuthContainerView extends LinearLayout
+ 
+     @Override
+     public String getClassNameIfItIsConfirmDeviceCredentialActivity() {
+-        return mConfig.mBiometricPromptBundle
+-                    .getCharSequence(KEY_CLASS_CONFIRM_DEVICE_CRED).toString();
++        final CharSequence className = mConfig.mBiometricPromptBundle
++                    .getCharSequence(KEY_CLASS_CONFIRM_DEVICE_CRED);
++        return className != null ? className.toString() : null;
+     }
+ 
+     @Override
+diff --git a/packages/SystemUI/src/com/android/systemui/biometrics/FODCircleViewImpl.java b/packages/SystemUI/src/com/android/systemui/biometrics/FODCircleViewImpl.java
+index 8f8f255d..ad57535a 100644
+--- a/packages/SystemUI/src/com/android/systemui/biometrics/FODCircleViewImpl.java
++++ b/packages/SystemUI/src/com/android/systemui/biometrics/FODCircleViewImpl.java
+@@ -18,6 +18,7 @@ package com.android.systemui.biometrics;
+ 
+ import android.content.Context;
+ import android.content.pm.PackageManager;
++import android.os.RemoteException;
+ import android.util.Slog;
+ import android.view.View;
+ 
+@@ -28,8 +29,11 @@ import com.android.systemui.util.Assert;
+ 
+ import lineageos.app.LineageContextConstants;
+ 
++import vendor.lineage.biometrics.fingerprint.inscreen.V1_0.IFingerprintInscreen;
++
+ import java.lang.ref.WeakReference;
+ import java.util.ArrayList;
++import java.util.NoSuchElementException;
+ import javax.inject.Inject;
+ import javax.inject.Singleton;
+ 
+@@ -59,6 +63,18 @@ public class FODCircleViewImpl extends SystemUI implements CommandQueue.Callback
+             return;
+         }
+         mCommandQueue.addCallback(this);
++        new Thread(() -> {
++            try {
++                IFingerprintInscreen.getService(true);
++            } catch (NoSuchElementException | RemoteException e) {
++                Slog.e(TAG, "Unable to get IFingerprintInscreen", e);
++                return;
++            }
++            mContext.getMainExecutor().execute(this::initFodCircleView);
++        }).start();
++    }
++
++    private void initFodCircleView() {
+         try {
+             mFodCircleView = new FODCircleView(mContext);
+             for (int i = 0; i < mCallbacks.size(); i++) {
+@@ -101,7 +117,7 @@ public class FODCircleViewImpl extends SystemUI implements CommandQueue.Callback
+     }
+ 
+     public int getHeight(boolean includeDecor) {
+-         return mFodCircleView.getHeight(includeDecor);
++         return mFodCircleView != null ? mFodCircleView.getHeight(includeDecor) : 0;
+     }
+ 
+     public void registerCallback(FODCircleViewImplCallback callback) {
+diff --git a/packages/SystemUI/src/com/android/systemui/doze/DozeMachine.java b/packages/SystemUI/src/com/android/systemui/doze/DozeMachine.java
+index 253a35c5..af2f6cd3 100644
+--- a/packages/SystemUI/src/com/android/systemui/doze/DozeMachine.java
++++ b/packages/SystemUI/src/com/android/systemui/doze/DozeMachine.java
+@@ -143,6 +143,7 @@ public class DozeMachine {
+     private final ArrayList<State> mQueuedRequests = new ArrayList<>();
+     private State mState = State.UNINITIALIZED;
+     private int mPulseReason;
++    private boolean mAlwaysOnExpired;
+     private boolean mWakeLockHeldForCurrentState = false;
+     private DockManager mDockManager;
+ 
+@@ -344,10 +345,21 @@ public class DozeMachine {
+         }
+     }
+ 
++    void expireAlwaysOn() {
++        mAlwaysOnExpired = true;
++        if (mState.isAlwaysOn() || mState == State.DOZE_AOD_PAUSED
++                || mState == State.DOZE_AOD_PAUSING) {
++            requestState(State.DOZE);
++        }
++    }
++
+     private State transitionPolicy(State requestedState) {
+         if (mState == State.FINISH) {
+             return State.FINISH;
+         }
++        if (mAlwaysOnExpired && requestedState.isAlwaysOn()) {
++            return State.DOZE;
++        }
+         if (mDozeHost.isDozeSuppressed() && requestedState.isAlwaysOn()) {
+             Log.i(TAG, "Doze is suppressed. Suppressing state: " + requestedState);
+             mDozeLog.traceDozeSuppressed(requestedState);
+diff --git a/packages/SystemUI/src/com/android/systemui/doze/DozeSensors.java b/packages/SystemUI/src/com/android/systemui/doze/DozeSensors.java
+index fae4f8b6..a0b672c7 100644
+--- a/packages/SystemUI/src/com/android/systemui/doze/DozeSensors.java
++++ b/packages/SystemUI/src/com/android/systemui/doze/DozeSensors.java
+@@ -38,6 +38,7 @@ import android.provider.Settings;
+ import android.text.TextUtils;
+ import android.util.Log;
+ import android.view.Display;
++import android.view.ViewConfiguration;
+ 
+ import androidx.annotation.VisibleForTesting;
+ 
+@@ -346,6 +347,7 @@ public class DozeSensors {
+ 
+         protected boolean mRequested;
+         protected boolean mRegistered;
++        private long mLastTapTime;
+         protected boolean mDisabled;
+         protected boolean mIgnoresSetting;
+         protected final DozeLog mDozeLog;
+@@ -408,7 +410,16 @@ public class DozeSensors {
+             }
+         }
+ 
++        private boolean usesSingleTapForDoubleTap() {
++            return mPulseReason == DozeLog.REASON_SENSOR_DOUBLE_TAP
++                    && !TextUtils.isEmpty(mConfig.tapSensorType())
++                    && mConfig.tapSensorType().equals(mConfig.doubleTapSensorType());
++        }
++
+         protected boolean enabledBySetting() {
++            if (usesSingleTapForDoubleTap() && mConfig.tapGestureEnabled(UserHandle.USER_CURRENT)) {
++                return false;
++            }
+             if (!mConfig.enabled(UserHandle.USER_CURRENT)) {
+                 return false;
+             } else if (TextUtils.isEmpty(mSetting)) {
+@@ -443,6 +454,17 @@ public class DozeSensors {
+                 }
+ 
+                 mRegistered = false;
++                if (usesSingleTapForDoubleTap()) {
++                    long now = event.timestamp / 1_000_000L;
++                    long interval = now - mLastTapTime;
++                    if (mLastTapTime == 0 || interval < ViewConfiguration.getDoubleTapMinTime()
++                            || interval > ViewConfiguration.getDoubleTapTimeout()) {
++                        mLastTapTime = now;
++                        updateListening();
++                        return;
++                    }
++                    mLastTapTime = 0;
++                }
+                 float screenX = -1;
+                 float screenY = -1;
+                 if (mReportsTouchCoordinates && event.values.length >= 2) {
+diff --git a/packages/SystemUI/src/com/android/systemui/doze/DozeTriggers.java b/packages/SystemUI/src/com/android/systemui/doze/DozeTriggers.java
+index 043edee4..84d8feef 100644
+--- a/packages/SystemUI/src/com/android/systemui/doze/DozeTriggers.java
++++ b/packages/SystemUI/src/com/android/systemui/doze/DozeTriggers.java
+@@ -26,8 +26,10 @@ import android.content.IntentFilter;
+ import android.content.res.Configuration;
+ import android.hardware.display.AmbientDisplayConfiguration;
+ import android.metrics.LogMaker;
++import android.os.Handler;
+ import android.os.SystemClock;
+ import android.os.UserHandle;
++import android.provider.Settings;
+ import android.text.format.Formatter;
+ import android.util.Log;
+ import android.view.Display;
+@@ -43,6 +45,7 @@ import com.android.systemui.Dependency;
+ import com.android.systemui.broadcast.BroadcastDispatcher;
+ import com.android.systemui.dock.DockManager;
+ import com.android.systemui.statusbar.phone.DozeParameters;
++import com.android.systemui.util.AlarmTimeout;
+ import com.android.systemui.util.Assert;
+ import com.android.systemui.util.sensors.AsyncSensorManager;
+ import com.android.systemui.util.sensors.ProximitySensor;
+@@ -74,6 +77,7 @@ public class DozeTriggers implements DozeMachine.Part {
+     private static final int PROXIMITY_TIMEOUT_DELAY_MS = 500;
+ 
+     private final Context mContext;
++    private final AlarmTimeout mAlwaysOnTimeout;
+     private final DozeMachine mMachine;
+     private final DozeLog mDozeLog;
+     private final DozeSensors mDozeSensors;
+@@ -162,6 +166,8 @@ public class DozeTriggers implements DozeMachine.Part {
+             DozeLog dozeLog, BroadcastDispatcher broadcastDispatcher) {
+         mContext = context;
+         mMachine = machine;
++        mAlwaysOnTimeout = new AlarmTimeout(alarmManager, machine::expireAlwaysOn,
++                "DozeAlwaysOnTimeout", new Handler(context.getMainLooper()));
+         mDozeHost = dozeHost;
+         mConfig = config;
+         mDozeParameters = dozeParameters;
+@@ -179,6 +185,7 @@ public class DozeTriggers implements DozeMachine.Part {
+ 
+     @Override
+     public void destroy() {
++        mAlwaysOnTimeout.cancel();
+         mDozeSensors.destroy();
+     }
+ 
+@@ -379,6 +386,11 @@ public class DozeTriggers implements DozeMachine.Part {
+     public void transitionTo(DozeMachine.State oldState, DozeMachine.State newState) {
+         switch (newState) {
+             case INITIALIZED:
++                int timeout = Settings.Secure.getIntForUser(mContext.getContentResolver(),
++                        "doze_always_on_timeout", 0, UserHandle.USER_CURRENT);
++                if (timeout > 0 && mConfig.alwaysOnEnabled(UserHandle.USER_CURRENT)) {
++                    mAlwaysOnTimeout.schedule(timeout, AlarmTimeout.MODE_IGNORE_IF_SCHEDULED);
++                }
+                 mBroadcastReceiver.register(mBroadcastDispatcher);
+                 mDozeHost.addCallback(mHostCallback);
+                 mDockManager.addListener(mDockEventListener);
+@@ -411,6 +423,7 @@ public class DozeTriggers implements DozeMachine.Part {
+                 mDozeSensors.requestTemporaryDisable();
+                 break;
+             case FINISH:
++                mAlwaysOnTimeout.cancel();
+                 mBroadcastReceiver.unregister(mBroadcastDispatcher);
+                 mDozeHost.removeCallback(mHostCallback);
+                 mDockManager.removeListener(mDockEventListener);
+diff --git a/services/core/Android.bp b/services/core/Android.bp
+index 55e109e3..2de1d9b2 100644
+--- a/services/core/Android.bp
++++ b/services/core/Android.bp
+@@ -126,6 +126,7 @@ java_library_static {
+         "android.hardware.light-java",
+         "android.hardware.tv.cec-V1.0-java",
+         "android.hardware.weaver-V1.0-java",
++        "weaver-aidl-client",
+         "android.hardware.biometrics.face-V1.0-java",
+         "android.hardware.biometrics.fingerprint-V2.2-java",
+         "android.hardware.oemlock-V1.0-java",
+@@ -186,3 +187,12 @@ prebuilt_etc {
+     name: "protolog.conf.json.gz",
+     src: ":services.core.json.gz",
+ }
++
++java_library {
++    name: "weaver-aidl-client",
++    srcs: ["hal/android/hardware/weaver/*.aidl"],
++    aidl: {
++        local_include_dirs: ["hal"],
++    },
++    platform_apis: true,
++}
+diff --git a/services/core/hal/android/hardware/weaver/IWeaver.aidl b/services/core/hal/android/hardware/weaver/IWeaver.aidl
+new file mode 100644
+index 00000000..e18d874b
+--- /dev/null
++++ b/services/core/hal/android/hardware/weaver/IWeaver.aidl
+@@ -0,0 +1,26 @@
++/*
++ * Copyright 2020 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.weaver;
++
++interface IWeaver {
++  android.hardware.weaver.WeaverConfig getConfig();
++  android.hardware.weaver.WeaverReadResponse read(in int slotId, in byte[] key);
++  void write(in int slotId, in byte[] key, in byte[] value);
++  const int STATUS_FAILED = 1;
++  const int STATUS_INCORRECT_KEY = 2;
++  const int STATUS_THROTTLE = 3;
++}
+diff --git a/services/core/hal/android/hardware/weaver/WeaverConfig.aidl b/services/core/hal/android/hardware/weaver/WeaverConfig.aidl
+new file mode 100644
+index 00000000..28883ccc
+--- /dev/null
++++ b/services/core/hal/android/hardware/weaver/WeaverConfig.aidl
+@@ -0,0 +1,23 @@
++/*
++ * Copyright 2020 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.weaver;
++
++parcelable WeaverConfig {
++  int slots;
++  int keySize;
++  int valueSize;
++}
+diff --git a/services/core/hal/android/hardware/weaver/WeaverReadResponse.aidl b/services/core/hal/android/hardware/weaver/WeaverReadResponse.aidl
+new file mode 100644
+index 00000000..3e55c0c1
+--- /dev/null
++++ b/services/core/hal/android/hardware/weaver/WeaverReadResponse.aidl
+@@ -0,0 +1,23 @@
++/*
++ * Copyright 2022 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.weaver;
++
++parcelable WeaverReadResponse {
++  long timeout;
++  byte[] value;
++  int status = 1;
++}
+diff --git a/services/core/hal/android/hardware/weaver/WeaverReadStatus.aidl b/services/core/hal/android/hardware/weaver/WeaverReadStatus.aidl
+new file mode 100644
+index 00000000..26c02398
+--- /dev/null
++++ b/services/core/hal/android/hardware/weaver/WeaverReadStatus.aidl
+@@ -0,0 +1,24 @@
++/*
++ * Copyright (C) 2022 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.weaver;
++@Backing(type="int")
++enum WeaverReadStatus {
++  OK,
++  FAILED,
++  INCORRECT_KEY,
++  THROTTLE,
++}
+diff --git a/services/core/java/com/android/server/locksettings/SyntheticPasswordManager.java b/services/core/java/com/android/server/locksettings/SyntheticPasswordManager.java
+index e2943f0a..ffc72775 100644
+--- a/services/core/java/com/android/server/locksettings/SyntheticPasswordManager.java
++++ b/services/core/java/com/android/server/locksettings/SyntheticPasswordManager.java
+@@ -29,6 +29,8 @@ import android.hardware.weaver.V1_0.WeaverReadResponse;
+ import android.hardware.weaver.V1_0.WeaverReadStatus;
+ import android.hardware.weaver.V1_0.WeaverStatus;
+ import android.os.RemoteException;
++import android.os.ServiceManager;
++import android.os.ServiceSpecificException;
+ import android.os.UserManager;
+ import android.security.GateKeeper;
+ import android.security.Scrypt;
+@@ -389,8 +391,70 @@ public class SyntheticPasswordManager {
+         mPasswordSlotManager = passwordSlotManager;
+     }
+ 
++    private static final class WeaverAidlAdapter extends IWeaver.Stub {
++        private final android.hardware.weaver.IWeaver mService;
++
++        WeaverAidlAdapter(android.hardware.weaver.IWeaver service) {
++            mService = service;
++        }
++
++        @Override
++        public void getConfig(getConfigCallback callback) throws RemoteException {
++            WeaverConfig config = new WeaverConfig();
++            try {
++                android.hardware.weaver.WeaverConfig result = mService.getConfig();
++                config.slots = result.slots;
++                config.keySize = result.keySize;
++                config.valueSize = result.valueSize;
++            } catch (ServiceSpecificException e) {
++                callback.onValues(WeaverStatus.FAILED, config);
++                return;
++            }
++            callback.onValues(WeaverStatus.OK, config);
++        }
++
++        @Override
++        public int write(int slot, ArrayList<Byte> key, ArrayList<Byte> value)
++                throws RemoteException {
++            try {
++                mService.write(slot, fromByteArrayList(key), fromByteArrayList(value));
++                return WeaverStatus.OK;
++            } catch (ServiceSpecificException e) {
++                return WeaverStatus.FAILED;
++            }
++        }
++
++        @Override
++        public void read(int slot, ArrayList<Byte> key, readCallback callback)
++                throws RemoteException {
++            WeaverReadResponse response = new WeaverReadResponse();
++            android.hardware.weaver.WeaverReadResponse result;
++            try {
++                result = mService.read(slot, fromByteArrayList(key));
++            } catch (ServiceSpecificException e) {
++                callback.onValues(WeaverReadStatus.FAILED, response);
++                return;
++            }
++            response.timeout = result.timeout < 0 || result.timeout > Integer.MAX_VALUE
++                    ? Integer.MAX_VALUE : (int) result.timeout;
++            if (result.status == android.hardware.weaver.WeaverReadStatus.OK) {
++                if (result.value == null || result.value.length == 0) {
++                    callback.onValues(WeaverReadStatus.FAILED, response);
++                    return;
++                }
++                response.value = toByteArrayList(result.value);
++            }
++            callback.onValues(result.status, response);
++        }
++    }
++
+     @VisibleForTesting
+     protected IWeaver getWeaverService() throws RemoteException {
++        android.hardware.weaver.IWeaver service = android.hardware.weaver.IWeaver.Stub.asInterface(
++                ServiceManager.waitForDeclaredService("android.hardware.weaver.IWeaver/default"));
++        if (service != null) {
++            return new WeaverAidlAdapter(service);
++        }
+         try {
+             return IWeaver.getService(/* retry */ true);
+         } catch (NoSuchElementException e) {
+diff --git a/services/core/java/com/android/server/pm/ApexManager.java b/services/core/java/com/android/server/pm/ApexManager.java
+index 1be8390a..5dd4478a 100644
+--- a/services/core/java/com/android/server/pm/ApexManager.java
++++ b/services/core/java/com/android/server/pm/ApexManager.java
+@@ -535,6 +535,12 @@ public abstract class ApexManager {
+                         Slog.w(TAG, "Scan apex failed, not a coreApp:" + ai.modulePath);
+                         continue;
+                     }
++                    if (e.error == PackageManager.INSTALL_FAILED_OLDER_SDK && ai.isFactory
++                            && new File(Environment.getVendorDirectory(), "apex").equals(
++                                    parseResult.scanFile.getParentFile())) {
++                        Slog.w(TAG, "Skipping vendor APEX requiring a newer SDK: " + ai.modulePath);
++                        continue;
++                    }
+                     throw new IllegalStateException("Unable to parse: " + ai.modulePath, throwable);
+                 } else {
+                     throw new IllegalStateException("Unexpected exception occurred while parsing "
+diff --git a/services/core/jni/Android.bp b/services/core/jni/Android.bp
+index 4c0db376..d0cd2b8b 100644
+--- a/services/core/jni/Android.bp
++++ b/services/core/jni/Android.bp
+@@ -124,6 +124,7 @@ cc_defaults {
+         "libschedulerservicehidl",
+         "libsensorservice",
+         "libsensorservicehidl",
++        "libsensorserviceaidl",
+         "libgui",
+         "libusbhost",
+         "libtinyalsa",
+diff --git a/services/core/jni/com_android_server_SystemServer.cpp b/services/core/jni/com_android_server_SystemServer.cpp
+index 76b17133..37f0f31c 100644
+--- a/services/core/jni/com_android_server_SystemServer.cpp
++++ b/services/core/jni/com_android_server_SystemServer.cpp
+@@ -24,12 +24,14 @@
+ #include <nativehelper/JNIHelp.h>
+ 
+ #include <binder/IServiceManager.h>
++#include <binder/Stability.h>
+ #include <hidl/HidlTransportSupport.h>
+ #include <incremental_service.h>
+ 
+ #include <schedulerservice/SchedulingPolicyService.h>
+ #include <sensorservice/SensorService.h>
+ #include <sensorservicehidl/SensorManager.h>
++#include <sensorserviceaidl/SensorManagerAidl.h>
+ #include <stats/StatsHal.h>
+ 
+ #include <bionic/malloc.h>
+@@ -56,6 +58,23 @@ static void android_server_SystemServer_startSensorService(JNIEnv* /* env */, jo
+ 
+ }
+ 
++class VendorStatsStub : public BBinder {
++public:
++    const String16& getInterfaceDescriptor() const override { return mDescriptor; }
++
++    status_t onTransact(uint32_t code, const Parcel& data, Parcel* reply, uint32_t flags) override {
++        if (code == FIRST_CALL_TRANSACTION + 16777214) {
++            reply->writeInt32(0);
++            return reply->writeInt32(2);
++        }
++        if (code == FIRST_CALL_TRANSACTION) return OK;
++        return BBinder::onTransact(code, data, reply, flags);
++    }
++
++private:
++    const String16 mDescriptor{"android.frameworks.stats.IStats"};
++};
++
+ static void android_server_SystemServer_startHidlServices(JNIEnv* env, jobject /* clazz */) {
+     using ::android::frameworks::schedulerservice::V1_0::ISchedulingPolicyService;
+     using ::android::frameworks::schedulerservice::V1_0::implementation::SchedulingPolicyService;
+@@ -76,6 +95,11 @@ static void android_server_SystemServer_startHidlServices(JNIEnv* env, jobject /
+     err = sensorService->registerAsService();
+     ALOGE_IF(err != OK, "Cannot register %s: %d", ISensorManager::descriptor, err);
+ 
++    err = defaultServiceManager()->addService(
++            String16("android.frameworks.sensorservice.ISensorManager/default"),
++            ::android::frameworks::sensorservice::createAidlSensorManager(sensorService));
++    ALOGE_IF(err != OK, "Cannot register AIDL ISensorManager: %d", err);
++
+     sp<ISchedulingPolicyService> schedulingService = new SchedulingPolicyService();
+     err = schedulingService->registerAsService();
+     ALOGE_IF(err != OK, "Cannot register %s: %d", ISchedulingPolicyService::descriptor, err);
+@@ -83,6 +107,12 @@ static void android_server_SystemServer_startHidlServices(JNIEnv* env, jobject /
+     sp<IStats> statsHal = new StatsHal();
+     err = statsHal->registerAsService();
+     ALOGE_IF(err != OK, "Cannot register %s: %d", IStats::descriptor, err);
++
++    sp<IBinder> vendorStats = new VendorStatsStub();
++    internal::Stability::markVintf(vendorStats.get());
++    err = defaultServiceManager()->addService(String16("android.frameworks.stats.IStats/default"),
++                                              vendorStats);
++    ALOGE_IF(err != OK, "Cannot register AIDL IStats: %d", err);
+ }
+ 
+ static void android_server_SystemServer_initZygoteChildHeapProfiling(JNIEnv* /* env */,

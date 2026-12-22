@@ -1,0 +1,220 @@
+diff --git a/contents/configuration/apexconfig.cc b/contents/configuration/apexconfig.cc
+index 58fa1cd..b299954 100644
+--- a/contents/configuration/apexconfig.cc
++++ b/contents/configuration/apexconfig.cc
+@@ -35,10 +35,26 @@ android::linkerconfig::modules::Configuration CreateApexConfiguration(
+   std::vector<DirToSection> dirToSection = {
+       {apex_info.path + "/bin", apex_info.name}};
+ 
+-  if (apex_info.name == "com.android.art") {
++  if (Var("ro.product.vendor.device", "") == "shiba" &&
++      (apex_info.name == "com.google.pixel.camera.hal" ||
++       apex_info.name == "com.google.android.hardware.biometrics.face" ||
++       apex_info.name == "com.google.pixel.wifi.ext" ||
++       apex_info.name == "com.google.android.widevine" ||
++       apex_info.name == "com.android.hardware.cas")) {
++    ctx.SetCurrentLinkerConfigType(LinkerConfigType::Legacy);
++    dirToSection.front().second = "vendor";
++    sections.push_back(BuildLegacySection(ctx, true));
++    sections.back().GetNamespace("default")->AddSearchPath(
++        apex_info.path + "/${LIB}", modules::AsanPath::SAME_PATH);
++  } else if (apex_info.name == "com.android.art") {
+     sections.push_back(BuildApexArtSection(ctx, apex_info));
+   } else {
+     sections.push_back(BuildApexDefaultSection(ctx, apex_info));
++    if (Var("ro.product.vendor.device", "") == "shiba" &&
++        apex_info.name == "com.android.media.swcodec") {
++      sections.back().GetNamespace("default")->GetLink("system").AddSharedLib(
++          "libshiba_gralloc.so");
++    }
+   }
+   return android::linkerconfig::modules::Configuration(std::move(sections),
+                                                        dirToSection);
+diff --git a/contents/configuration/legacy.cc b/contents/configuration/legacy.cc
+index b857a3d..595d336 100644
+--- a/contents/configuration/legacy.cc
++++ b/contents/configuration/legacy.cc
+@@ -29,16 +29,19 @@ android::linkerconfig::modules::Configuration CreateLegacyConfiguration(
+   std::vector<Section> sections;
+   ctx.SetCurrentLinkerConfigType(LinkerConfigType::Legacy);
+ 
++  const bool shiba = Var("ro.product.vendor.device", "") == "shiba";
+   sections.emplace_back(BuildLegacySection(ctx));
++  if (shiba) {
++    sections.emplace_back(BuildLegacySection(ctx, true));
++  }
+   sections.emplace_back(BuildPostInstallSection(ctx));
+ 
+   const std::vector<DirToSection> kDirToSection = {
+-      // All binaries gets the same configuration 'legacy'
+       {"/system", "legacy"},
+       {Var("SYSTEM_EXT"), "legacy"},
+       {Var("PRODUCT"), "legacy"},
+-      {"/vendor", "legacy"},
+-      {"/odm", "legacy"},
++      {"/vendor", shiba ? "vendor" : "legacy"},
++      {"/odm", shiba ? "vendor" : "legacy"},
+       {"/sbin", "legacy"},
+       // Except for /postinstall, where only /system and /product are searched
+       {"/postinstall", "postinstall"},
+diff --git a/contents/include/linkerconfig/namespacebuilder.h b/contents/include/linkerconfig/namespacebuilder.h
+index eeb2cbf..b6b34bc 100644
+--- a/contents/include/linkerconfig/namespacebuilder.h
++++ b/contents/include/linkerconfig/namespacebuilder.h
+@@ -30,7 +30,7 @@ enum class VndkUserPartition {
+ 
+ typedef modules::Namespace NamespaceBuilder(const Context& ctx);
+ 
+-NamespaceBuilder BuildSystemDefaultNamespace;
++modules::Namespace BuildSystemDefaultNamespace(const Context& ctx, bool vendor_first = false);
+ NamespaceBuilder BuildSphalNamespace;
+ NamespaceBuilder BuildRsNamespace;
+ NamespaceBuilder BuildVendorDefaultNamespace;
+diff --git a/contents/include/linkerconfig/sectionbuilder.h b/contents/include/linkerconfig/sectionbuilder.h
+index bc0431c..a67ea10 100644
+--- a/contents/include/linkerconfig/sectionbuilder.h
++++ b/contents/include/linkerconfig/sectionbuilder.h
+@@ -39,7 +39,7 @@ SectionBuilder BuildSystemSection;
+ SectionBuilder BuildVendorSection;
+ SectionBuilder BuildProductSection;
+ SectionBuilder BuildUnrestrictedSection;
+-SectionBuilder BuildLegacySection;
++modules::Section BuildLegacySection(Context& ctx, bool vendor_first = false);
+ SectionBuilder BuildPostInstallSection;
+ SectionBuilder BuildRecoverySection;
+ ApexSectionBuilder BuildApexDefaultSection;
+diff --git a/contents/namespace/sphal.cc b/contents/namespace/sphal.cc
+index e97197f..0a1e7ff 100644
+--- a/contents/namespace/sphal.cc
++++ b/contents/namespace/sphal.cc
+@@ -24,6 +24,7 @@
+ //
+ // Note that there is no link from the default namespace to this namespace.
+ 
++#include "linkerconfig/environment.h"
+ #include "linkerconfig/namespacebuilder.h"
+ 
+ using android::linkerconfig::modules::AsanPath;
+@@ -38,6 +39,12 @@ Namespace BuildSphalNamespace([[maybe_unused]] const Context& ctx) {
+   Namespace ns("sphal",
+                /*is_isolated=*/!ctx.IsUnrestrictedSection(),
+                /*is_visible=*/true);
++  const bool vendorLinks =
++      ctx.IsLegacyConfig() ||
++      (ctx.IsApexBinaryConfig() && Var("ro.product.vendor.device", "") == "shiba");
++  if (vendorLinks) {
++    ns.AddSearchPath("/vendor/odm/${LIB}", AsanPath::WITH_DATA_ASAN);
++  }
+   ns.AddSearchPath("/odm/${LIB}", AsanPath::WITH_DATA_ASAN);
+   ns.AddSearchPath("/vendor/${LIB}", AsanPath::WITH_DATA_ASAN);
+   ns.AddSearchPath("/vendor/${LIB}/egl", AsanPath::WITH_DATA_ASAN);
+@@ -47,6 +54,14 @@ Namespace BuildSphalNamespace([[maybe_unused]] const Context& ctx) {
+   ns.AddPermittedPath("/vendor/${LIB}", AsanPath::WITH_DATA_ASAN);
+   ns.AddPermittedPath("/system/vendor/${LIB}", AsanPath::NONE);
+ 
++  if (vendorLinks) {
++    ns.GetLink(ctx.GetSystemNamespaceName())
++        .AddSharedLib("libc.so", "libdl.so", "libm.so", "liblog.so",
++                      "libbinder_ndk.so", "libnativewindow.so", "libsync.so",
++                      "libvndksupport.so");
++    return ns;
++  }
++
+   if (ctx.IsApexBinaryConfig() && !ctx.IsVndkAvailable()) {
+     // If device is legacy, let Sphal libraries access to system lib path for
+     // VNDK-SP libraries
+diff --git a/contents/namespace/systemdefault.cc b/contents/namespace/systemdefault.cc
+index a9bfdb1..9100fbd 100644
+--- a/contents/namespace/systemdefault.cc
++++ b/contents/namespace/systemdefault.cc
+@@ -17,6 +17,12 @@
+ // Framework-side code runs in this namespace. Libs from /vendor partition can't
+ // be loaded in this namespace.
+ 
++#include <dirent.h>
++
++#include <set>
++#include <string>
++#include <vector>
++
+ #include "linkerconfig/common.h"
+ #include "linkerconfig/environment.h"
+ #include "linkerconfig/namespace.h"
+@@ -29,7 +35,31 @@ using android::linkerconfig::modules::Namespace;
+ namespace android {
+ namespace linkerconfig {
+ namespace contents {
+-Namespace BuildSystemDefaultNamespace([[maybe_unused]] const Context& ctx) {
++
++static std::set<std::string> ListLibs(const std::vector<std::string>& dirs) {
++  std::set<std::string> libs;
++  for (const auto& dir : dirs) {
++    DIR* d = opendir(dir.c_str());
++    if (!d) continue;
++    while (dirent* e = readdir(d)) {
++      std::string name = e->d_name;
++      if (name.size() > 3 && name.compare(name.size() - 3, 3, ".so") == 0) libs.insert(name);
++    }
++    closedir(d);
++  }
++  return libs;
++}
++
++static std::vector<std::string> SystemOnlyLibs() {
++  auto vendor = ListLibs({"/vendor/lib64", "/vendor/lib64/hw", "/vendor/lib64/egl", "/vendor/lib",
++                          "/vendor/lib/hw", "/vendor/lib/egl", "/odm/lib64", "/odm/lib"});
++  std::vector<std::string> libs;
++  for (const auto& lib : ListLibs({"/system/lib64", "/system/lib"})) {
++    if (!vendor.count(lib)) libs.push_back(lib);
++  }
++  return libs;
++}
++Namespace BuildSystemDefaultNamespace(const Context& ctx, bool vendor_first) {
+   bool is_fully_treblelized = ctx.IsDefaultConfig();
+   std::string product = Var("PRODUCT");
+   std::string system_ext = Var("SYSTEM_EXT");
+@@ -40,6 +70,16 @@ Namespace BuildSystemDefaultNamespace([[maybe_unused]] const Context& ctx) {
+                /*is_isolated=*/is_fully_treblelized,
+                /*is_visible=*/true);
+ 
++  if (vendor_first) {
++    ns.AddSearchPath("/vendor/odm/${LIB}", AsanPath::WITH_DATA_ASAN);
++    ns.AddSearchPath("/vendor/${LIB}", AsanPath::WITH_DATA_ASAN);
++    ns.AddSearchPath("/vendor/${LIB}/hw", AsanPath::WITH_DATA_ASAN);
++    ns.AddSearchPath("/vendor/${LIB}/egl", AsanPath::WITH_DATA_ASAN);
++    const auto libs = SystemOnlyLibs();
++    ns.GetLink("system").AddSharedLib(libs);
++    ns.AddRequires(std::vector{"libneuralnetworks.so"});
++    return ns;
++  }
+   ns.AddSearchPath("/system/${LIB}", AsanPath::WITH_DATA_ASAN);
+   ns.AddSearchPath(system_ext + "/${LIB}", AsanPath::WITH_DATA_ASAN);
+   if (!IsProductVndkVersionDefined() || !is_fully_treblelized) {
+diff --git a/contents/section/legacy.cc b/contents/section/legacy.cc
+index 7605845..95589d8 100644
+--- a/contents/section/legacy.cc
++++ b/contents/section/legacy.cc
+@@ -27,14 +27,19 @@ using android::linkerconfig::modules::Section;
+ namespace android {
+ namespace linkerconfig {
+ namespace contents {
+-Section BuildLegacySection(Context& ctx) {
+-  ctx.SetCurrentSection(SectionType::System);
++Section BuildLegacySection(Context& ctx, bool vendor_first) {
++  ctx.SetCurrentSection(vendor_first ? SectionType::Vendor : SectionType::System);
+   std::vector<Namespace> namespaces;
+ 
+-  namespaces.emplace_back(BuildSystemDefaultNamespace(ctx));
++  namespaces.emplace_back(BuildSystemDefaultNamespace(ctx, vendor_first));
++  if (vendor_first) {
++    namespaces.emplace_back(BuildSystemNamespace(ctx));
++  } else if (Var("ro.product.vendor.device", "") == "shiba") {
++    namespaces.emplace_back(BuildSphalNamespace(ctx));
++  }
+ 
+   return BuildSection(ctx,
+-                      "legacy",
++                      vendor_first ? "vendor" : "legacy",
+                       std::move(namespaces),
+                       {
+                           "com.android.art",

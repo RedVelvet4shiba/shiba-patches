@@ -1,0 +1,240 @@
+diff --git a/HalManifest.cpp b/HalManifest.cpp
+index 9118773..7400f51 100644
+--- a/HalManifest.cpp
++++ b/HalManifest.cpp
+@@ -48,6 +48,11 @@ bool HalManifest::shouldAdd(const ManifestHal& hal) const {
+     if (hal.isOverride()) {
+         return true;
+     }
++    if (hal.format == HalFormat::AIDL) {
++        return hal.forEachInstance([this](const ManifestInstance& instance) {
++            return !hasAidlInstance(instance.package(), instance.interface(), instance.instance());
++        });
++    }
+     auto existingHals = mHals.equal_range(hal.name);
+     std::set<size_t> existingMajorVersions;
+     for (auto it = existingHals.first; it != existingHals.second; ++it) {
+diff --git a/VintfObject.cpp b/VintfObject.cpp
+index 13e2f5c..dcefc06 100644
+--- a/VintfObject.cpp
++++ b/VintfObject.cpp
+@@ -253,8 +253,10 @@ status_t VintfObject::fetchDeviceHalManifest(HalManifest* out, std::string* erro
+     if (vendorStatus == OK) {
+         *out = std::move(vendorManifest);
+         status_t fragmentStatus = addDirectoryManifests(kVendorManifestFragmentDir, out, error);
+-        if (fragmentStatus != OK) {
+-            return fragmentStatus;
++        if (fragmentStatus != OK) return fragmentStatus;
++        if (getPropertyFetcher()->getProperty("ro.product.vendor.device", "") == "shiba") {
++            fragmentStatus = addDirectoryManifests("/system/etc/shiba/vintf/", out, error);
++            if (fragmentStatus != OK) return fragmentStatus;
+         }
+     }
+ 
+diff --git a/constants-private.h b/constants-private.h
+index dfe732c..823a181 100644
+--- a/constants-private.h
++++ b/constants-private.h
+@@ -21,11 +21,7 @@ namespace android {
+ namespace vintf {
+ namespace details {
+ 
+-// All <version> tags in <hal format="aidl"> tags are ignored, and an implicit version
+-// is inserted so that compatibility checks for different HAL formats can be unified.
+-// This is an implementation detail of libvintf and won't be written to actual XML files.
+-// 0.0 is not used because FQName / FqInstance consider it an invalid value.
+-static constexpr VersionRange kFakeAidlVersionRange{SIZE_MAX, SIZE_MAX};
++static constexpr VersionRange kFakeAidlVersionRange{SIZE_MAX, 1};
+ static constexpr Version kFakeAidlVersion = kFakeAidlVersionRange.minVer();
+ 
+ }  // namespace details
+diff --git a/parse_xml.cpp b/parse_xml.cpp
+index e42f9f7..e3ed01e 100644
+--- a/parse_xml.cpp
++++ b/parse_xml.cpp
+@@ -18,6 +18,7 @@
+ 
+ #define LOG_TAG "libvintf"
+ #include <android-base/logging.h>
++#include <android-base/parseint.h>
+ 
+ #include "parse_xml.h"
+ 
+@@ -697,9 +698,10 @@ struct ManifestHalConverter : public XmlNodeConverter<ManifestHal> {
+         if (!hal.transportArch.empty()) {
+             appendChild(root, transportArchConverter(hal.transportArch, d));
+         }
+-        // Don't output <version> for format="aidl"
+         if (hal.format != HalFormat::AIDL) {
+             appendChildren(root, versionConverter, hal.versions, d);
++        } else if (!hal.versions.empty() && hal.versions.front().minorVer != 1) {
++            appendTextElement(root, "version", std::to_string(hal.versions.front().minorVer), d);
+         }
+         appendChildren(root, halInterfaceConverter, iterateValues(hal.interfaces), d);
+         if (hal.isOverride()) {
+@@ -709,7 +711,13 @@ struct ManifestHalConverter : public XmlNodeConverter<ManifestHal> {
+         if (flags.isFqnameEnabled()) {
+             std::set<std::string> simpleFqInstances;
+             hal.forEachInstance([&simpleFqInstances](const auto& manifestInstance) {
+-                simpleFqInstances.emplace(manifestInstance.getSimpleFqInstance());
++                if (manifestInstance.format() == HalFormat::NATIVE &&
++                    manifestInstance.interface() == "INative") {
++                    simpleFqInstances.emplace("@" + to_string(manifestInstance.version()) + "/" +
++                                              manifestInstance.instance());
++                } else {
++                    simpleFqInstances.emplace(manifestInstance.getSimpleFqInstance());
++                }
+                 return true;
+             });
+             appendTextElements(root, fqInstanceConverter.elementName(), simpleFqInstances, d);
+@@ -721,7 +729,8 @@ struct ManifestHalConverter : public XmlNodeConverter<ManifestHal> {
+             !parseOptionalAttr(root, "override", false, &object->mIsOverride, error) ||
+             !parseTextElement(root, "name", &object->name, error) ||
+             !parseOptionalChild(root, transportArchConverter, {}, &object->transportArch, error) ||
+-            !parseChildren(root, versionConverter, &object->versions, error) ||
++            (object->format != HalFormat::AIDL &&
++             !parseChildren(root, versionConverter, &object->versions, error)) ||
+             !parseChildren(root, halInterfaceConverter, &interfaces, error)) {
+             return false;
+         }
+@@ -746,13 +755,17 @@ struct ManifestHalConverter : public XmlNodeConverter<ManifestHal> {
+                                  << object->name;
+                     object->transportArch = {};
+                 }
+-                if (!object->versions.empty()) {
+-                    LOG(WARNING) << "Ignoring <version> on manifest <hal format=\"aidl\"> "
+-                                 << object->name;
+-                    object->versions.clear();
++                auto versions = getChildren(root, "version");
++                Version version = details::kFakeAidlVersion;
++                if (versions.size() > 1 ||
++                    (!versions.empty() &&
++                     (!android::base::ParseUint(getText(versions.front()), &version.minorVer,
++                                                size_t{INT32_MAX}) ||
++                      version.minorVer == 0))) {
++                    *error = "Invalid AIDL version for " + object->name;
++                    return false;
+                 }
+-                // Insert fake version for AIDL HALs so that forEachInstance works.
+-                object->versions.push_back(details::kFakeAidlVersion);
++                object->versions = {version};
+             } break;
+             default: {
+                 LOG(FATAL) << "Unhandled HalFormat "
+@@ -784,7 +797,21 @@ struct ManifestHalConverter : public XmlNodeConverter<ManifestHal> {
+ #endif
+ 
+         std::set<FqInstance> fqInstances;
+-        if (!parseChildren(root, fqInstanceConverter, &fqInstances, error)) {
++        if (object->format == HalFormat::NATIVE) {
++            for (auto node : getChildren(root, "fqname")) {
++                auto text = getText(node);
++                auto slash = text.find('/');
++                FqInstance instance;
++                if (slash != std::string::npos && text.find("::") == std::string::npos) {
++                    text.insert(slash, "::INative");
++                }
++                if (!instance.setTo(text)) {
++                    *error = "Invalid native instance: " + getText(node);
++                    return false;
++                }
++                fqInstances.insert(std::move(instance));
++            }
++        } else if (!parseChildren(root, fqInstanceConverter, &fqInstances, error)) {
+             return false;
+         }
+         std::set<FqInstance> fqInstancesToInsert;
+@@ -794,15 +821,14 @@ struct ManifestHalConverter : public XmlNodeConverter<ManifestHal> {
+                 return false;
+             }
+             if (object->format == HalFormat::AIDL) {
+-                // <fqname> in AIDL HALs should not contain version. Put in the fake
+-                // kFakeAidlVersion so that compatibility check works.
+-                FqInstance withFakeVersion;
+-                if (!withFakeVersion.setTo(details::kFakeAidlVersion.majorVer,
+-                                           details::kFakeAidlVersion.minorVer, e.getInterface(),
+-                                           e.getInstance())) {
++                const auto& version = object->versions.front();
++                FqInstance instance;
++                if (e.hasVersion() || !instance.setTo(version.majorVer, version.minorVer,
++                                                      e.getInterface(), e.getInstance())) {
++                    *error = "Invalid AIDL instance: " + e.string();
+                     return false;
+                 }
+-                fqInstancesToInsert.emplace(std::move(withFakeVersion));
++                fqInstancesToInsert.emplace(std::move(instance));
+             } else {
+                 fqInstancesToInsert.emplace(std::move(e));
+             }
+@@ -917,6 +943,13 @@ struct HalManifestSepolicyConverter : public XmlNodeConverter<Version> {
+         appendChild(root, versionConverter(m, d));
+     }
+     bool buildObject(Version* object, NodeType* root, std::string* error) const override {
++        auto node = getChild(root, "version");
++        if (node) {
++            auto text = getText(node);
++            if (text.size() == 6 && text.find_first_not_of("0123456789") == std::string::npos) {
++                return parse(text + ".0", object);
++            }
++        }
+         return parseChild(root, versionConverter, object, error);
+     }
+ };
+@@ -1026,16 +1059,19 @@ struct HalManifestConverter : public XmlNodeConverter<HalManifest> {
+     }
+     bool buildObject(HalManifest* object, NodeType* root, std::string* error) const override {
+         Version metaVersion;
+-        if (!parseAttr(root, "version", &metaVersion, error)) return false;
+-        if (metaVersion > kMetaVersion) {
++        if (!parseAttr(root, "version", &metaVersion, error) ||
++            !parseAttr(root, "type", &object->mType, error)) {
++            return false;
++        }
++        if (metaVersion > kMetaVersion &&
++            (metaVersion != Version{9, 0} || object->mType != SchemaType::DEVICE)) {
+             *error = "Unrecognized manifest.version " + to_string(metaVersion) + " (libvintf@" +
+                      to_string(kMetaVersion) + ")";
+             return false;
+         }
+ 
+         std::vector<ManifestHal> hals;
+-        if (!parseAttr(root, "type", &object->mType, error) ||
+-            !parseChildren(root, manifestHalConverter, &hals, error)) {
++        if (!parseChildren(root, manifestHalConverter, &hals, error)) {
+             return false;
+         }
+         if (object->mType == SchemaType::DEVICE) {
+@@ -1213,19 +1249,29 @@ struct CompatibilityMatrixConverter : public XmlNodeConverter<CompatibilityMatri
+     bool buildObject(CompatibilityMatrix* object, NodeType* root,
+                      std::string* error) const override {
+         Version metaVersion;
+-        if (!parseAttr(root, "version", &metaVersion, error)) return false;
+-        if (metaVersion > kMetaVersion) {
++        if (!parseAttr(root, "version", &metaVersion, error) ||
++            !parseAttr(root, "type", &object->mType, error)) {
++            return false;
++        }
++        if (metaVersion > kMetaVersion &&
++            (metaVersion != Version{9, 0} || object->mType != SchemaType::DEVICE)) {
+             *error = "Unrecognized compatibility-matrix.version " + to_string(metaVersion) +
+                      " (libvintf@" + to_string(kMetaVersion) + ")";
+             return false;
+         }
+ 
+         std::vector<MatrixHal> hals;
+-        if (!parseAttr(root, "type", &object->mType, error) ||
+-            !parseChildren(root, matrixHalConverter, &hals, error)) {
++        if (!parseChildren(root, matrixHalConverter, &hals, error)) {
+             return false;
+         }
+ 
++        // Newer schemas dropped the optional attribute; their HALs are optional.
++        if (metaVersion > kMetaVersion) {
++            for (auto& hal : hals) {
++                hal.optional = true;
++            }
++        }
++
+         if (object->mType == SchemaType::FRAMEWORK) {
+             // <avb> and <sepolicy> can be missing because it can be determined at build time, not
+             // hard-coded in the XML file.

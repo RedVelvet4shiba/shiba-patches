@@ -1,0 +1,224 @@
+diff --git a/suspend/1.0/default/Android.bp b/suspend/1.0/default/Android.bp
+index 2fb6110..7a1e286 100644
+--- a/suspend/1.0/default/Android.bp
++++ b/suspend/1.0/default/Android.bp
+@@ -38,11 +38,55 @@ cc_defaults {
+     ],
+ }
+ 
++genrule {
++    name: "system_suspend_aidl_v1",
++    tools: ["aidl"],
++    srcs: ["aidl/android/system/suspend/*.aidl"],
++    cmd: "$(location aidl) --lang=cpp --structured --stability=vintf --version=1 " +
++        "-Isystem/hardware/interfaces/suspend/1.0/default/aidl " +
++        "-o $(genDir) -h $(genDir) $(in)",
++    out: [
++        "android/system/suspend/BnSystemSuspend.h",
++        "android/system/suspend/BnWakeLock.h",
++        "android/system/suspend/BnWakeLockType.h",
++        "android/system/suspend/BpSystemSuspend.h",
++        "android/system/suspend/BpWakeLock.h",
++        "android/system/suspend/BpWakeLockType.h",
++        "android/system/suspend/ISystemSuspend.cpp",
++        "android/system/suspend/ISystemSuspend.h",
++        "android/system/suspend/IWakeLock.cpp",
++        "android/system/suspend/IWakeLock.h",
++        "android/system/suspend/WakeLockType.cpp",
++        "android/system/suspend/WakeLockType.h",
++    ],
++}
++
++soong_config_module_type {
++    name: "suspend_cc_defaults",
++    module_type: "cc_defaults",
++    config_namespace: "system_suspend",
++    bool_variables: ["aidl"],
++    properties: ["srcs", "generated_headers", "cflags", "vintf_fragments"],
++}
++
++suspend_cc_defaults {
++    name: "system_suspend_aidl_defaults",
++    soong_config_variables: {
++        aidl: {
++            srcs: ["SystemSuspendAidl.cpp"],
++            generated_headers: ["system_suspend_aidl_v1"],
++            cflags: ["-DSUSPEND_AIDL"],
++            vintf_fragments: ["suspend-aidl.xml"],
++        },
++    },
++}
++
+ cc_binary {
+     name: "android.system.suspend@1.0-service",
+     relative_install_path: "hw",
+     defaults: [
+         "system_suspend_defaults",
++        "system_suspend_aidl_defaults",
+         "system_suspend_stats_defaults",
+     ],
+     init_rc: ["android.system.suspend@1.0-service.rc"],
+diff --git a/suspend/1.0/default/SystemSuspend.cpp b/suspend/1.0/default/SystemSuspend.cpp
+index 8f89de3..75af79c 100644
+--- a/suspend/1.0/default/SystemSuspend.cpp
++++ b/suspend/1.0/default/SystemSuspend.cpp
+@@ -140,9 +140,12 @@ bool SystemSuspend::forceSuspend() {
+ 
+ Return<sp<IWakeLock>> SystemSuspend::acquireWakeLock(WakeLockType /* type */,
+                                                      const hidl_string& name) {
+-    auto pid = getCallingPid();
++    return acquireWakeLockForPid(name, getCallingPid());
++}
++
++sp<IWakeLock> SystemSuspend::acquireWakeLockForPid(const hidl_string& name, int pid) {
+     auto timeNow = getTimeNow();
+-    IWakeLock* wl = new WakeLock{this, name, pid};
++    sp<IWakeLock> wl = new WakeLock{this, name, pid};
+     mStatsList.updateOnAcquire(name, pid, timeNow);
+     return wl;
+ }
+diff --git a/suspend/1.0/default/SystemSuspend.h b/suspend/1.0/default/SystemSuspend.h
+index 9fe9319..8920500 100644
+--- a/suspend/1.0/default/SystemSuspend.h
++++ b/suspend/1.0/default/SystemSuspend.h
+@@ -85,6 +85,7 @@ class SystemSuspend : public ISystemSuspend {
+                   std::chrono::milliseconds baseSleepTime,
+                   const sp<SuspendControlService>& controlService, bool useSuspendCounter = true);
+     Return<sp<IWakeLock>> acquireWakeLock(WakeLockType type, const hidl_string& name) override;
++    sp<IWakeLock> acquireWakeLockForPid(const hidl_string& name, int pid);
+     void incSuspendCounter(const std::string& name);
+     void decSuspendCounter(const std::string& name);
+     bool enableAutosuspend();
+@@ -125,6 +126,11 @@ class SystemSuspend : public ISystemSuspend {
+ };
+ 
+ }  // namespace V1_0
++
++#ifdef SUSPEND_AIDL
++status_t registerSystemSuspend(const sp<V1_0::SystemSuspend>& suspend);
++#endif
++
+ }  // namespace suspend
+ }  // namespace system
+ }  // namespace android
+diff --git a/suspend/1.0/default/SystemSuspendAidl.cpp b/suspend/1.0/default/SystemSuspendAidl.cpp
+new file mode 100644
+index 0000000..4cc8efb
+--- /dev/null
++++ b/suspend/1.0/default/SystemSuspendAidl.cpp
+@@ -0,0 +1,49 @@
++#include "SystemSuspend.h"
++
++#include <android/system/suspend/ISystemSuspend.cpp>
++#include <android/system/suspend/IWakeLock.cpp>
++#include <binder/IPCThreadState.h>
++#include <binder/IServiceManager.h>
++
++namespace android::system::suspend
++{
++class WakeLockAidl final : public BnWakeLock
++{
++  public:
++    explicit WakeLockAidl(sp<V1_0::IWakeLock> lock) : _lock(std::move(lock)) {}
++
++    binder::Status release() override
++    {
++        _lock->release();
++
++        return binder::Status::ok();
++    }
++
++  private:
++    const sp<V1_0::IWakeLock> _lock;
++};
++
++class SystemSuspendAidl final : public BnSystemSuspend
++{
++  public:
++    explicit SystemSuspendAidl(sp<V1_0::SystemSuspend> suspend) : _suspend(std::move(suspend)) {}
++
++    binder::Status acquireWakeLock(WakeLockType, const std::string& name, sp<IWakeLock>* lock) override
++    {
++        auto pid = android::IPCThreadState::self()->getCallingPid();
++        *lock = new WakeLockAidl(_suspend->acquireWakeLockForPid(name, pid));
++
++        return binder::Status::ok();
++    }
++
++  private:
++    const sp<V1_0::SystemSuspend> _suspend;
++};
++
++status_t registerSystemSuspend(const sp<V1_0::SystemSuspend>& suspend)
++{
++    return defaultServiceManager()->addService(String16("android.system.suspend.ISystemSuspend/default"),
++                                               new SystemSuspendAidl(suspend));
++}
++
++}
+diff --git a/suspend/1.0/default/aidl/android/system/suspend/ISystemSuspend.aidl b/suspend/1.0/default/aidl/android/system/suspend/ISystemSuspend.aidl
+new file mode 100644
+index 0000000..f26654c
+--- /dev/null
++++ b/suspend/1.0/default/aidl/android/system/suspend/ISystemSuspend.aidl
+@@ -0,0 +1,6 @@
++package android.system.suspend;
++
++@VintfStability
++interface ISystemSuspend {
++    android.system.suspend.IWakeLock acquireWakeLock(android.system.suspend.WakeLockType type, @utf8InCpp String name);
++}
+diff --git a/suspend/1.0/default/aidl/android/system/suspend/IWakeLock.aidl b/suspend/1.0/default/aidl/android/system/suspend/IWakeLock.aidl
+new file mode 100644
+index 0000000..e349304
+--- /dev/null
++++ b/suspend/1.0/default/aidl/android/system/suspend/IWakeLock.aidl
+@@ -0,0 +1,6 @@
++package android.system.suspend;
++
++@VintfStability
++interface IWakeLock {
++    oneway void release();
++}
+diff --git a/suspend/1.0/default/aidl/android/system/suspend/WakeLockType.aidl b/suspend/1.0/default/aidl/android/system/suspend/WakeLockType.aidl
+new file mode 100644
+index 0000000..c40b468
+--- /dev/null
++++ b/suspend/1.0/default/aidl/android/system/suspend/WakeLockType.aidl
+@@ -0,0 +1,7 @@
++package android.system.suspend;
++
++@VintfStability
++enum WakeLockType {
++    PARTIAL = 0,
++    FULL = 1,
++}
+diff --git a/suspend/1.0/default/main.cpp b/suspend/1.0/default/main.cpp
+index ab1c9d0..d73e065 100644
+--- a/suspend/1.0/default/main.cpp
++++ b/suspend/1.0/default/main.cpp
+@@ -94,6 +94,11 @@ int main() {
+         new SystemSuspend(std::move(wakeupCountFd), std::move(stateFd), std::move(suspendStatsFd),
+                           kNativeWakeLockStatsCapacity, std::move(kernelWakelockStatsFd),
+                           100ms /* baseSleepTime */, suspendControl, true /* mUseSuspendCounter*/);
++#ifdef SUSPEND_AIDL
++    if (android::system::suspend::registerSystemSuspend(suspend) != android::OK) {
++        LOG(FATAL) << "Unable to register AIDL system-suspend service";
++    }
++#endif
+     status_t status = suspend->registerAsService();
+     if (android::OK != status) {
+         LOG(FATAL) << "Unable to register system-suspend service: " << status;
+diff --git a/suspend/1.0/default/suspend-aidl.xml b/suspend/1.0/default/suspend-aidl.xml
+new file mode 100644
+index 0000000..9801024
+--- /dev/null
++++ b/suspend/1.0/default/suspend-aidl.xml
+@@ -0,0 +1,7 @@
++<manifest version="1.0" type="framework">
++    <hal format="aidl">
++        <name>android.system.suspend</name>
++        <version>1</version>
++        <fqname>ISystemSuspend/default</fqname>
++    </hal>
++</manifest>

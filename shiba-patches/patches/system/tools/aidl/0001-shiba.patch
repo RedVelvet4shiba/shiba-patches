@@ -1,0 +1,12 @@
+diff --git a/generate_cpp.cpp b/generate_cpp.cpp
+index b9b2d12..d4b2e98 100644
+--- a/generate_cpp.cpp
++++ b/generate_cpp.cpp
+@@ -1171,6 +1171,7 @@ std::unique_ptr<Document> BuildParcelSource(const AidlTypenames& typenames,
+         "}",
+         kAndroidStatusVarName));
+   }
++  read_block->AddLiteral("_aidl_parcel->setDataPosition(_aidl_start_pos + _aidl_parcelable_size);\n");
+   read_block->AddLiteral(StringPrintf("return %s", kAndroidStatusVarName));
+ 
+   unique_ptr<MethodImpl> write{

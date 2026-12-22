@@ -1,0 +1,12 @@
+diff --git a/nci/jni/NativeNfcManager.cpp b/nci/jni/NativeNfcManager.cpp
+index 5048262..dbedc6b 100644
+--- a/nci/jni/NativeNfcManager.cpp
++++ b/nci/jni/NativeNfcManager.cpp
+@@ -798,6 +798,7 @@ void nfaDeviceManagementCallback(uint8_t dmEvent,
+           eventData->rf_field.status, eventData->rf_field.rf_field_status);
+       if (!sP2pActive && eventData->rf_field.status == NFA_STATUS_OK) {
+         struct nfc_jni_native_data* nat = getNative(NULL, NULL);
++        if (nat == NULL) break;
+         JNIEnv* e = NULL;
+         ScopedAttach attach(nat->vm, &e);
+         if (e == NULL) {

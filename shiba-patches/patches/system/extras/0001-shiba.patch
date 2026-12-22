@@ -1,0 +1,32 @@
+diff --git a/libfscrypt/fscrypt.cpp b/libfscrypt/fscrypt.cpp
+index a52ed90..f9d752a 100644
+--- a/libfscrypt/fscrypt.cpp
++++ b/libfscrypt/fscrypt.cpp
+@@ -59,6 +59,7 @@ static const auto contents_modes = std::vector<ModeLookupEntry>{
+ 
+ static const auto filenames_modes = std::vector<ModeLookupEntry>{
+         {"aes-256-cts"s, FSCRYPT_MODE_AES_256_CTS},
++        {"aes-256-hctr2"s, FSCRYPT_MODE_AES_256_HCTR2},
+         {"aes-256-heh"s, FSCRYPT_MODE_AES_256_HEH},
+         {"adiantum"s, FSCRYPT_MODE_ADIANTUM},
+ };
+diff --git a/libfscrypt/tests/fscrypt_test.cpp b/libfscrypt/tests/fscrypt_test.cpp
+index 4fbd742..067dbf4 100644
+--- a/libfscrypt/tests/fscrypt_test.cpp
++++ b/libfscrypt/tests/fscrypt_test.cpp
+@@ -139,6 +139,15 @@ TEST(fscrypt, ParseOptions) {
+     EXPECT_FALSE(ParseOptionsForApiLevel(30, "adiantum:aes-256-cts", &dummy_options));
+     EXPECT_FALSE(ParseOptionsForApiLevel(29, "aes-256-xts:adiantum", &dummy_options));
+     EXPECT_FALSE(ParseOptionsForApiLevel(30, "aes-256-xts:adiantum", &dummy_options));
++    {
++        TEST_STRING(34, ":aes-256-hctr2:inlinecrypt_optimized+wrappedkey_v0",
++                    "aes-256-xts:aes-256-hctr2:v2+inlinecrypt_optimized+wrappedkey_v0");
++        EXPECT_EQ(2, options.version);
++        EXPECT_EQ(FSCRYPT_MODE_AES_256_XTS, options.contents_mode);
++        EXPECT_EQ(FSCRYPT_MODE_AES_256_HCTR2, options.filenames_mode);
++        EXPECT_EQ(FSCRYPT_POLICY_FLAGS_PAD_16 | FSCRYPT_POLICY_FLAG_IV_INO_LBLK_64, options.flags);
++        EXPECT_TRUE(options.use_hw_wrapped_key);
++    }
+     {
+         TEST_STRING(30, "::inlinecrypt_optimized",
+                     "aes-256-xts:aes-256-cts:v2+inlinecrypt_optimized");

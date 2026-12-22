@@ -1,0 +1,38 @@
+diff --git a/recovery_utils/roots.cpp b/recovery_utils/roots.cpp
+index 284db4c..6c1558f 100644
+--- a/recovery_utils/roots.cpp
++++ b/recovery_utils/roots.cpp
+@@ -375,11 +375,32 @@ bool HasCache() {
+ 
+ static bool logical_partitions_auto_mapped = false;
+ 
++static bool create_writable_logical_partitions(const std::string& super_device) {
++  auto metadata = android::fs_mgr::ReadCurrentMetadata(super_device);
++  if (!metadata) return false;
++
++  android::fs_mgr::CreateLogicalPartitionParams params = {
++    .block_device = super_device,
++    .metadata = metadata.get(),
++    .force_writable = true,
++  };
++
++  for (const auto& partition : metadata->partitions) {
++    if (!partition.num_extents || (partition.attributes & LP_PARTITION_ATTR_DISABLED)) continue;
++
++    params.partition = &partition;
++    std::string path;
++    if (!android::fs_mgr::CreateLogicalPartition(params, &path)) return false;
++  }
++
++  return true;
++}
++
+ void map_logical_partitions() {
+   if (android::base::GetBoolProperty("ro.boot.dynamic_partitions", false) &&
+       !logical_partitions_mapped()) {
+     std::string super_name = fs_mgr_get_super_partition_name();
+-    if (!android::fs_mgr::CreateLogicalPartitions("/dev/block/by-name/" + super_name)) {
++    if (!create_writable_logical_partitions("/dev/block/by-name/" + super_name)) {
+       LOG(ERROR) << "Failed to map logical partitions";
+     } else {
+       logical_partitions_auto_mapped = true;

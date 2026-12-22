@@ -1,0 +1,76 @@
+diff --git a/audio/core/all-versions/default/Android.bp b/audio/core/all-versions/default/Android.bp
+index 0af81b2..1ebec77 100644
+--- a/audio/core/all-versions/default/Android.bp
++++ b/audio/core/all-versions/default/Android.bp
+@@ -1,8 +1,6 @@
+ cc_defaults {
+     name: "android.hardware.audio-impl_default",
+     relative_install_path: "hw",
+-    proprietary: true,
+-    vendor: true,
+     srcs: [
+         "Conversions.cpp",
+         "Device.cpp",
+diff --git a/audio/effect/all-versions/default/Android.bp b/audio/effect/all-versions/default/Android.bp
+index d9bb78b..e173163 100644
+--- a/audio/effect/all-versions/default/Android.bp
++++ b/audio/effect/all-versions/default/Android.bp
+@@ -1,7 +1,6 @@
+ cc_defaults {
+     name: "android.hardware.audio.effect-impl_default",
+     defaults: ["hidl_defaults"],
+-    vendor: true,
+     relative_install_path: "hw",
+     srcs: [
+         "AcousticEchoCancelerEffect.cpp",
+diff --git a/bluetooth/audio/2.0/default/Android.bp b/bluetooth/audio/2.0/default/Android.bp
+index 0db0028..6792990 100644
+--- a/bluetooth/audio/2.0/default/Android.bp
++++ b/bluetooth/audio/2.0/default/Android.bp
+@@ -1,7 +1,7 @@
+ cc_library_shared {
+     name: "android.hardware.bluetooth.audio@2.0-impl",
+     defaults: ["hidl_defaults"],
+-    vendor: true,
++    vendor_available: true,
+     relative_install_path: "hw",
+     srcs: [
+         "BluetoothAudioProvidersFactory.cpp",
+@@ -27,7 +27,7 @@ cc_library_shared {
+ cc_library_shared {
+     name: "libbluetooth_audio_session",
+     defaults: ["hidl_defaults"],
+-    vendor: true,
++    vendor_available: true,
+     srcs: [
+         "session/BluetoothAudioSession.cpp",
+         "session/BluetoothAudioSupportedCodecsDB.cpp",
+diff --git a/boot/1.1/default/boot_control/Android.bp b/boot/1.1/default/boot_control/Android.bp
+index b2e68df..bee81b4 100644
+--- a/boot/1.1/default/boot_control/Android.bp
++++ b/boot/1.1/default/boot_control/Android.bp
+@@ -59,3 +59,8 @@ cc_library_shared {
+         "libhardware",
+     ],
+ }
++
++filegroup {
++    name: "shiba_boot_control_src",
++    srcs: ["libboot_control.cpp"],
++}
+diff --git a/compatibility_matrices/Android.mk b/compatibility_matrices/Android.mk
+index e69fc8d..07df176 100644
+--- a/compatibility_matrices/Android.mk
++++ b/compatibility_matrices/Android.mk
+@@ -56,8 +56,9 @@ endif # DEVICE_FRAMEWORK_COMPATIBILITY_MATRIX_FILE
+ LOCAL_ADD_VBMETA_VERSION := true
+ LOCAL_ASSEMBLE_VINTF_ENV_VARS := \
+     POLICYVERS \
+-    PLATFORM_SEPOLICY_VERSION \
+-    PLATFORM_SEPOLICY_COMPAT_VERSIONS
++    PLATFORM_SEPOLICY_VERSION
++LOCAL_ASSEMBLE_VINTF_ENV_VARS_OVERRIDE := \
++    PLATFORM_SEPOLICY_COMPAT_VERSIONS="$(PLATFORM_SEPOLICY_COMPAT_VERSIONS) $(TARGET_VENDOR_SEPOLICY_VERSIONS)"
+ 
+ include $(BUILD_FRAMEWORK_COMPATIBILITY_MATRIX)
+ 

@@ -1,0 +1,958 @@
+diff --git a/fs_mgr/fs_mgr.cpp b/fs_mgr/fs_mgr.cpp
+index fc70edd..d8c60d1 100644
+--- a/fs_mgr/fs_mgr.cpp
++++ b/fs_mgr/fs_mgr.cpp
+@@ -1964,7 +1964,7 @@ static bool InstallZramDevice(const std::string& device) {
+ static bool PrepareZramBackingDevice(off64_t size) {
+ 
+     constexpr const char* file_path = "/data/per_boot/zram_swap";
+-    if (size == 0) return true;
++    if (size == 0 || access(ZRAM_BACK_DEV, F_OK) != 0) return true;
+ 
+     // Prepare target path
+     unique_fd target_fd(TEMP_FAILURE_RETRY(open(file_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600)));
+diff --git a/fs_mgr/fs_mgr_boot_config.cpp b/fs_mgr/fs_mgr_boot_config.cpp
+index abece4d..d1a50dd 100644
+--- a/fs_mgr/fs_mgr_boot_config.cpp
++++ b/fs_mgr/fs_mgr_boot_config.cpp
+@@ -14,6 +14,7 @@
+  * limitations under the License.
+  */
+ 
++#include <algorithm>
+ #include <algorithm>
+ #include <iterator>
+ #include <string>
+@@ -24,8 +25,43 @@
+ #include <android-base/strings.h>
+ #include <android-base/properties.h>
+ 
++#include <fstab/fstab.h>
++
+ #include "fs_mgr_priv.h"
+ 
++namespace android {
++namespace fs_mgr {
++
++std::vector<std::pair<std::string, std::string>> ReadBootconfig() {
++    std::string bootconfig;
++    if (!android::base::ReadFileToString("/proc/bootconfig", &bootconfig)) return {};
++
++    std::vector<std::pair<std::string, std::string>> result;
++    for (const auto& line : android::base::Split(bootconfig, "\n")) {
++        auto pos = line.find('=');
++        auto key = android::base::Trim(line.substr(0, pos));
++        if (key.empty()) continue;
++
++        std::string value;
++        if (pos != std::string::npos) {
++            value = android::base::Trim(line.substr(pos + 1));
++            if (key == "androidboot.boot_device" || key == "androidboot.boot_devices") {
++                value.erase(std::remove(value.begin(), value.end(), '"'), value.end());
++            } else {
++                std::string_view sv(value);
++                android::base::ConsumePrefix(&sv, "\"");
++                android::base::ConsumeSuffix(&sv, "\"");
++                value = android::base::StringReplace(sv, R"(", ")", ",", true);
++            }
++        }
++        result.emplace_back(std::move(key), std::move(value));
++    }
++    return result;
++}
++
++}
++}
++
+ std::vector<std::pair<std::string, std::string>> fs_mgr_parse_boot_config(const std::string& cmdline) {
+     static constexpr char quote = '"';
+ 
+@@ -110,6 +146,13 @@ bool fs_mgr_get_boot_config(const std::string& key, std::string* out_val) {
+         return true;
+     }
+ 
++    for (const auto& [name, value] : android::fs_mgr::ReadBootconfig()) {
++        if (name == "androidboot." + key) {
++            *out_val = value;
++            return true;
++        }
++    }
++
+     // finally, fallback to kernel cmdline, properties may not be ready yet
+     if (fs_mgr_get_boot_config_from_kernel_cmdline(key, out_val)) {
+         return true;
+diff --git a/fs_mgr/fs_mgr_fstab.cpp b/fs_mgr/fs_mgr_fstab.cpp
+index 1a3e2c8..d2d6eb0 100644
+--- a/fs_mgr/fs_mgr_fstab.cpp
++++ b/fs_mgr/fs_mgr_fstab.cpp
+@@ -855,6 +855,17 @@ std::set<std::string> GetBootDevices() {
+         return std::set<std::string>(boot_devices.begin(), boot_devices.end());
+     }
+ 
++    for (const auto& [key, devices] : ReadBootconfig()) {
++        if (key == "androidboot.boot_devices" || key == "androidboot.boot_device") {
++            std::set<std::string> result;
++            for (auto device : Split(devices, " ")) {
++                if (!device.empty() && device.back() == ',') device.pop_back();
++                if (!device.empty()) result.insert(device);
++            }
++            if (!result.empty()) return result;
++        }
++    }
++
+     // Fallback to extract boot devices from fstab.
+     Fstab fstab;
+     if (!ReadDefaultFstab(&fstab)) {
+diff --git a/fs_mgr/include_fstab/fstab/fstab.h b/fs_mgr/include_fstab/fstab/fstab.h
+index 5647ff0..b2288c4 100644
+--- a/fs_mgr/include_fstab/fstab/fstab.h
++++ b/fs_mgr/include_fstab/fstab/fstab.h
+@@ -21,6 +21,7 @@
+ 
+ #include <set>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ std::string fs_mgr_get_slot_suffix();
+@@ -29,6 +30,8 @@ std::string fs_mgr_get_other_slot_suffix();
+ namespace android {
+ namespace fs_mgr {
+ 
++std::vector<std::pair<std::string, std::string>> ReadBootconfig();
++
+ struct FstabEntry {
+     std::string blk_device;
+     std::string logical_partition_name;
+diff --git a/fs_mgr/libsnapshot/snapshot.cpp b/fs_mgr/libsnapshot/snapshot.cpp
+index 4178349..420922d 100644
+--- a/fs_mgr/libsnapshot/snapshot.cpp
++++ b/fs_mgr/libsnapshot/snapshot.cpp
+@@ -1564,6 +1564,9 @@ bool SnapshotManager::CreateLogicalAndSnapshotPartitions(
+                 .partition_opener = &opener,
+                 .timeout_ms = timeout_ms,
+         };
++#ifdef __ANDROID_RECOVERY__
++        params.force_writable = true;
++#endif
+         std::string ignore_path;
+         if (!MapPartitionWithSnapshot(lock.get(), std::move(params), &ignore_path)) {
+             return false;
+diff --git a/gatekeeperd/Android.bp b/gatekeeperd/Android.bp
+index 27a6452..7838572 100644
+--- a/gatekeeperd/Android.bp
++++ b/gatekeeperd/Android.bp
+@@ -24,7 +24,11 @@ cc_binary {
+     ],
+     srcs: [
+         "gatekeeperd.cpp",
++        ":gatekeeper_hal_aidl",
+     ],
++    aidl: {
++        local_include_dirs: ["hal"],
++    },
+ 
+     shared_libs: [
+         "libbinder",
+@@ -80,3 +84,9 @@ cc_library_shared {
+         "libbinder",
+     ],
+ }
++
++filegroup {
++    name: "gatekeeper_hal_aidl",
++    srcs: ["hal/android/hardware/**/*.aidl"],
++    path: "hal",
++}
+diff --git a/gatekeeperd/gatekeeperd.cpp b/gatekeeperd/gatekeeperd.cpp
+index 1d65b1c..55a974b 100644
+--- a/gatekeeperd/gatekeeperd.cpp
++++ b/gatekeeperd/gatekeeperd.cpp
+@@ -19,6 +19,8 @@
+ #include <android/service/gatekeeper/BnGateKeeperService.h>
+ #include <gatekeeper/GateKeeperResponse.h>
+ 
++#include <arpa/inet.h>
++#include <endian.h>
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <inttypes.h>
+@@ -42,9 +44,11 @@
+ #include <utils/Log.h>
+ #include <utils/String16.h>
+ 
++#include <android/hardware/gatekeeper/IGatekeeper.h>
+ #include <hidl/HidlSupport.h>
+ #include <android/hardware/gatekeeper/1.0/IGatekeeper.h>
+ 
++using AidlGatekeeper = android::hardware::gatekeeper::IGatekeeper;
+ using android::sp;
+ using android::hardware::gatekeeper::V1_0::IGatekeeper;
+ using android::hardware::gatekeeper::V1_0::GatekeeperStatusCode;
+@@ -65,10 +69,11 @@ class GateKeeperProxy : public BnGateKeeperService {
+ public:
+     GateKeeperProxy() {
+         clear_state_if_needed_done = false;
+-        hw_device = IGatekeeper::getService();
++        aidl_hw_device = waitForVintfService<AidlGatekeeper>();
++        if (!aidl_hw_device) hw_device = IGatekeeper::getService();
+         is_running_gsi = android::base::GetBoolProperty(android::gsi::kGsiBootedProp, false);
+ 
+-        if (!hw_device) {
++        if (!aidl_hw_device && !hw_device) {
+             LOG(ERROR) << "Could not find Gatekeeper device, which makes me very sad.";
+         }
+     }
+@@ -95,7 +100,9 @@ public:
+ 
+         if (mark_cold_boot() && !is_running_gsi) {
+             ALOGI("cold boot: clearing state");
+-            if (hw_device) {
++            if (aidl_hw_device) {
++                aidl_hw_device->deleteAllUsers();
++            } else if (hw_device) {
+                 hw_device->deleteAllUsers([](const GatekeeperResponse &){});
+             }
+         }
+@@ -150,7 +157,7 @@ public:
+     uint32_t adjust_uid(uint32_t uid) {
+         static constexpr uint32_t kGsiOffset = 1000000;
+         CHECK(uid < kGsiOffset);
+-        CHECK(hw_device != nullptr);
++        CHECK(aidl_hw_device || hw_device);
+         if (is_running_gsi) {
+             return uid + kGsiOffset;
+         }
+@@ -176,46 +183,63 @@ public:
+         // need a desired password to enroll
+         if (desiredPassword.size() == 0) return GK_ERROR;
+ 
+-        if (!hw_device) {
++        if (!aidl_hw_device && !hw_device) {
+             LOG(ERROR) << "has no HAL to talk to";
+             return GK_ERROR;
+         }
+ 
+-        android::hardware::hidl_vec<uint8_t> curPwdHandle;
+-        android::hardware::hidl_vec<uint8_t> curPwd;
++        uint64_t secureUserId = 0;
++        if (aidl_hw_device) {
++            hardware::gatekeeper::GatekeeperEnrollResponse rsp;
++            const std::vector<uint8_t> empty;
++            const bool hasCurrent = currentPasswordHandle && currentPassword;
++            auto status = aidl_hw_device->enroll(adjust_uid(uid),
++                    hasCurrent ? *currentPasswordHandle : empty, hasCurrent ? *currentPassword : empty,
++                    desiredPassword, &rsp);
++            if (!status.isOk()) return GK_ERROR;
++            if (rsp.statusCode == AidlGatekeeper::ERROR_RETRY_TIMEOUT && rsp.timeoutMs > 0) {
++                *gkResponse = GKResponse::retry(rsp.timeoutMs);
++                return Status::ok();
++            }
++            if (rsp.statusCode < 0 || rsp.data.empty()) return GK_ERROR;
++            secureUserId = rsp.secureUserId;
++            *gkResponse = GKResponse::ok(rsp.data);
++        } else {
++            android::hardware::hidl_vec<uint8_t> curPwdHandle;
++            android::hardware::hidl_vec<uint8_t> curPwd;
+ 
+-        if (currentPasswordHandle && currentPassword) {
+-            if (currentPasswordHandle->size() != sizeof(gatekeeper::password_handle_t)) {
+-                LOG(INFO) << "Password handle has wrong length";
+-                return GK_ERROR;
++            if (currentPasswordHandle && currentPassword) {
++                if (currentPasswordHandle->size() != sizeof(gatekeeper::password_handle_t)) {
++                    LOG(INFO) << "Password handle has wrong length";
++                    return GK_ERROR;
++                }
++                curPwdHandle.setToExternal(const_cast<uint8_t*>(currentPasswordHandle->data()),
++                                           currentPasswordHandle->size());
++                curPwd.setToExternal(const_cast<uint8_t*>(currentPassword->data()),
++                                     currentPassword->size());
+             }
+-            curPwdHandle.setToExternal(const_cast<uint8_t*>(currentPasswordHandle->data()),
+-                                       currentPasswordHandle->size());
+-            curPwd.setToExternal(const_cast<uint8_t*>(currentPassword->data()),
+-                                 currentPassword->size());
+-        }
+ 
+-        android::hardware::hidl_vec<uint8_t> newPwd;
+-        newPwd.setToExternal(const_cast<uint8_t*>(desiredPassword.data()), desiredPassword.size());
+-
+-        uint32_t hw_uid = adjust_uid(uid);
+-        Return<void> hwRes = hw_device->enroll(
+-                hw_uid, curPwdHandle, curPwd, newPwd, [&gkResponse](const GatekeeperResponse& rsp) {
+-                    if (rsp.code >= GatekeeperStatusCode::STATUS_OK) {
+-                        *gkResponse = GKResponse::ok({rsp.data.begin(), rsp.data.end()});
+-                    } else if (rsp.code == GatekeeperStatusCode::ERROR_RETRY_TIMEOUT &&
+-                               rsp.timeout > 0) {
+-                        *gkResponse = GKResponse::retry(rsp.timeout);
+-                    } else {
+-                        *gkResponse = GKResponse::error();
+-                    }
+-                });
+-        if (!hwRes.isOk()) {
+-            LOG(ERROR) << "enroll transaction failed";
+-            return GK_ERROR;
+-        }
++            android::hardware::hidl_vec<uint8_t> newPwd;
++            newPwd.setToExternal(const_cast<uint8_t*>(desiredPassword.data()), desiredPassword.size());
+ 
+-        if (gkResponse->response_code() == GKResponseCode::OK && !gkResponse->should_reenroll()) {
++            uint32_t hw_uid = adjust_uid(uid);
++            Return<void> hwRes = hw_device->enroll(
++                    hw_uid, curPwdHandle, curPwd, newPwd, [&gkResponse](const GatekeeperResponse& rsp) {
++                        if (rsp.code >= GatekeeperStatusCode::STATUS_OK) {
++                            *gkResponse = GKResponse::ok({rsp.data.begin(), rsp.data.end()});
++                        } else if (rsp.code == GatekeeperStatusCode::ERROR_RETRY_TIMEOUT &&
++                                   rsp.timeout > 0) {
++                            *gkResponse = GKResponse::retry(rsp.timeout);
++                        } else {
++                            *gkResponse = GKResponse::error();
++                        }
++                    });
++            if (!hwRes.isOk()) {
++                LOG(ERROR) << "enroll transaction failed";
++                return GK_ERROR;
++            }
++
++            if (gkResponse->response_code() != GKResponseCode::OK) return Status::ok();
+             if (gkResponse->payload().size() != sizeof(gatekeeper::password_handle_t)) {
+                 LOG(ERROR) << "HAL returned password handle of invalid length "
+                            << gkResponse->payload().size();
+@@ -225,8 +249,11 @@ public:
+             const gatekeeper::password_handle_t* handle =
+                     reinterpret_cast<const gatekeeper::password_handle_t*>(
+                             gkResponse->payload().data());
+-            store_sid(uid, handle->user_id);
++            secureUserId = handle->user_id;
++        }
+ 
++        if (gkResponse->response_code() == GKResponseCode::OK && !gkResponse->should_reenroll()) {
++            store_sid(uid, secureUserId);
+             GKResponse verifyResponse;
+             // immediately verify this password so we don't ask the user to enter it again
+             // if they just created it.
+@@ -259,41 +286,68 @@ public:
+         // can't verify if we're missing either param
+         if (enrolledPasswordHandle.size() == 0 || providedPassword.size() == 0) return GK_ERROR;
+ 
+-        if (!hw_device) return GK_ERROR;
+-
+-        if (enrolledPasswordHandle.size() != sizeof(gatekeeper::password_handle_t)) {
+-            LOG(INFO) << "Password handle has wrong length";
+-            return GK_ERROR;
+-        }
+-        const gatekeeper::password_handle_t* handle =
+-                reinterpret_cast<const gatekeeper::password_handle_t*>(
+-                        enrolledPasswordHandle.data());
+-
+-        uint32_t hw_uid = adjust_uid(uid);
+-        android::hardware::hidl_vec<uint8_t> curPwdHandle;
+-        curPwdHandle.setToExternal(const_cast<uint8_t*>(enrolledPasswordHandle.data()),
+-                                   enrolledPasswordHandle.size());
+-        android::hardware::hidl_vec<uint8_t> enteredPwd;
+-        enteredPwd.setToExternal(const_cast<uint8_t*>(providedPassword.data()),
+-                                 providedPassword.size());
+-
+-        Return<void> hwRes = hw_device->verify(
+-                hw_uid, challenge, curPwdHandle, enteredPwd,
+-                [&gkResponse](const GatekeeperResponse& rsp) {
+-                    if (rsp.code >= GatekeeperStatusCode::STATUS_OK) {
+-                        *gkResponse = GKResponse::ok(
+-                                {rsp.data.begin(), rsp.data.end()},
+-                                rsp.code == GatekeeperStatusCode::STATUS_REENROLL /* reenroll */);
+-                    } else if (rsp.code == GatekeeperStatusCode::ERROR_RETRY_TIMEOUT) {
+-                        *gkResponse = GKResponse::retry(rsp.timeout);
+-                    } else {
+-                        *gkResponse = GKResponse::error();
+-                    }
+-                });
++        if (!aidl_hw_device && !hw_device) return GK_ERROR;
++
++        uint64_t secureUserId = 0;
++        if (aidl_hw_device) {
++            hardware::gatekeeper::GatekeeperVerifyResponse rsp;
++            auto status = aidl_hw_device->verify(adjust_uid(uid), challenge, enrolledPasswordHandle,
++                                                 providedPassword, &rsp);
++            if (!status.isOk()) return GK_ERROR;
++            if (rsp.statusCode == AidlGatekeeper::ERROR_RETRY_TIMEOUT && rsp.timeoutMs > 0) {
++                *gkResponse = GKResponse::retry(rsp.timeoutMs);
++                return Status::ok();
++            }
++            if (rsp.statusCode < 0) return GK_ERROR;
++            const auto& token = rsp.hardwareAuthToken;
++            hw_auth_token_t hat = {};
++            if (token.mac.size() != sizeof(hat.hmac)) return GK_ERROR;
++            secureUserId = token.userId;
++            hat.challenge = token.challenge;
++            hat.user_id = secureUserId;
++            hat.authenticator_id = token.authenticatorId;
++            hat.authenticator_type = htonl(static_cast<uint32_t>(token.authenticatorType));
++            hat.timestamp = htobe64(token.timestamp.milliSeconds);
++            memcpy(hat.hmac, token.mac.data(), sizeof(hat.hmac));
++            const auto* data = reinterpret_cast<const uint8_t*>(&hat);
++            *gkResponse = GKResponse::ok({data, data + sizeof(hat)},
++                                          rsp.statusCode == AidlGatekeeper::STATUS_REENROLL);
++        } else {
++            if (enrolledPasswordHandle.size() != sizeof(gatekeeper::password_handle_t)) {
++                LOG(INFO) << "Password handle has wrong length";
++                return GK_ERROR;
++            }
++            const gatekeeper::password_handle_t* handle =
++                    reinterpret_cast<const gatekeeper::password_handle_t*>(
++                            enrolledPasswordHandle.data());
+ 
+-        if (!hwRes.isOk()) {
+-            LOG(ERROR) << "verify transaction failed";
+-            return GK_ERROR;
++            uint32_t hw_uid = adjust_uid(uid);
++            android::hardware::hidl_vec<uint8_t> curPwdHandle;
++            curPwdHandle.setToExternal(const_cast<uint8_t*>(enrolledPasswordHandle.data()),
++                                       enrolledPasswordHandle.size());
++            android::hardware::hidl_vec<uint8_t> enteredPwd;
++            enteredPwd.setToExternal(const_cast<uint8_t*>(providedPassword.data()),
++                                     providedPassword.size());
++
++            Return<void> hwRes = hw_device->verify(
++                    hw_uid, challenge, curPwdHandle, enteredPwd,
++                    [&gkResponse](const GatekeeperResponse& rsp) {
++                        if (rsp.code >= GatekeeperStatusCode::STATUS_OK) {
++                            *gkResponse = GKResponse::ok(
++                                    {rsp.data.begin(), rsp.data.end()},
++                                    rsp.code == GatekeeperStatusCode::STATUS_REENROLL /* reenroll */);
++                        } else if (rsp.code == GatekeeperStatusCode::ERROR_RETRY_TIMEOUT) {
++                            *gkResponse = GKResponse::retry(rsp.timeout);
++                        } else {
++                            *gkResponse = GKResponse::error();
++                        }
++                    });
++
++            if (!hwRes.isOk()) {
++                LOG(ERROR) << "verify transaction failed";
++                return GK_ERROR;
++            }
++            secureUserId = handle->user_id;
+         }
+ 
+         if (gkResponse->response_code() == GKResponseCode::OK) {
+@@ -315,7 +369,7 @@ public:
+                 }
+             }
+ 
+-            maybe_store_sid(uid, handle->user_id);
++            maybe_store_sid(uid, secureUserId);
+         }
+ 
+         return Status::ok();
+@@ -336,7 +390,9 @@ public:
+         }
+         clear_sid(uid);
+ 
+-        if (hw_device) {
++        if (aidl_hw_device) {
++            aidl_hw_device->deleteUser(adjust_uid(uid));
++        } else if (hw_device) {
+             uint32_t hw_uid = adjust_uid(uid);
+             hw_device->deleteUser(hw_uid, [] (const GatekeeperResponse &){});
+         }
+@@ -364,7 +420,7 @@ public:
+             return PERMISSION_DENIED;
+         }
+ 
+-        if (hw_device == NULL) {
++        if (!aidl_hw_device && !hw_device) {
+             const char *result = "Device not available";
+             write(fd, result, strlen(result) + 1);
+         } else {
+@@ -376,6 +432,7 @@ public:
+     }
+ 
+ private:
++    sp<AidlGatekeeper> aidl_hw_device;
+     sp<IGatekeeper> hw_device;
+ 
+     bool clear_state_if_needed_done;
+diff --git a/gatekeeperd/hal/android/hardware/gatekeeper/GatekeeperEnrollResponse.aidl b/gatekeeperd/hal/android/hardware/gatekeeper/GatekeeperEnrollResponse.aidl
+new file mode 100644
+index 0000000..5d0999f
+--- /dev/null
++++ b/gatekeeperd/hal/android/hardware/gatekeeper/GatekeeperEnrollResponse.aidl
+@@ -0,0 +1,24 @@
++/*
++ * Copyright (C) 2022 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.gatekeeper;
++
++parcelable GatekeeperEnrollResponse {
++  int statusCode;
++  int timeoutMs;
++  long secureUserId;
++  byte[] data;
++}
+diff --git a/gatekeeperd/hal/android/hardware/gatekeeper/GatekeeperVerifyResponse.aidl b/gatekeeperd/hal/android/hardware/gatekeeper/GatekeeperVerifyResponse.aidl
+new file mode 100644
+index 0000000..d4ef7c3
+--- /dev/null
++++ b/gatekeeperd/hal/android/hardware/gatekeeper/GatekeeperVerifyResponse.aidl
+@@ -0,0 +1,23 @@
++/*
++ * Copyright (C) 2022 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.gatekeeper;
++
++parcelable GatekeeperVerifyResponse {
++  int statusCode;
++  int timeoutMs;
++  android.hardware.security.keymint.HardwareAuthToken hardwareAuthToken;
++}
+diff --git a/gatekeeperd/hal/android/hardware/gatekeeper/IGatekeeper.aidl b/gatekeeperd/hal/android/hardware/gatekeeper/IGatekeeper.aidl
+new file mode 100644
+index 0000000..f0862a3
+--- /dev/null
++++ b/gatekeeperd/hal/android/hardware/gatekeeper/IGatekeeper.aidl
+@@ -0,0 +1,29 @@
++/*
++ * Copyright (C) 2022 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.gatekeeper;
++
++interface IGatekeeper {
++  void deleteAllUsers();
++  void deleteUser(in int uid);
++  android.hardware.gatekeeper.GatekeeperEnrollResponse enroll(in int uid, in byte[] currentPasswordHandle, in byte[] currentPassword, in byte[] desiredPassword);
++  android.hardware.gatekeeper.GatekeeperVerifyResponse verify(in int uid, in long challenge, in byte[] enrolledPasswordHandle, in byte[] providedPassword);
++  const int STATUS_REENROLL = 1;
++  const int STATUS_OK = 0;
++  const int ERROR_GENERAL_FAILURE = (-1) /* -1 */;
++  const int ERROR_RETRY_TIMEOUT = (-2) /* -2 */;
++  const int ERROR_NOT_IMPLEMENTED = (-3) /* -3 */;
++}
+diff --git a/gatekeeperd/hal/android/hardware/security/keymint/HardwareAuthToken.aidl b/gatekeeperd/hal/android/hardware/security/keymint/HardwareAuthToken.aidl
+new file mode 100644
+index 0000000..5f77b87
+--- /dev/null
++++ b/gatekeeperd/hal/android/hardware/security/keymint/HardwareAuthToken.aidl
+@@ -0,0 +1,26 @@
++/*
++ * Copyright 2020 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.security.keymint;
++
++parcelable HardwareAuthToken {
++  long challenge;
++  long userId;
++  long authenticatorId;
++  android.hardware.security.keymint.HardwareAuthenticatorType authenticatorType;
++  android.hardware.security.secureclock.Timestamp timestamp;
++  byte[] mac;
++}
+diff --git a/gatekeeperd/hal/android/hardware/security/keymint/HardwareAuthenticatorType.aidl b/gatekeeperd/hal/android/hardware/security/keymint/HardwareAuthenticatorType.aidl
+new file mode 100644
+index 0000000..e72c3a8
+--- /dev/null
++++ b/gatekeeperd/hal/android/hardware/security/keymint/HardwareAuthenticatorType.aidl
+@@ -0,0 +1,24 @@
++/*
++ * Copyright 2020 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.security.keymint;
++@Backing(type="int")
++enum HardwareAuthenticatorType {
++  NONE = 0,
++  PASSWORD = 1,
++  FINGERPRINT = 2,
++  ANY = -1,
++}
+diff --git a/gatekeeperd/hal/android/hardware/security/secureclock/Timestamp.aidl b/gatekeeperd/hal/android/hardware/security/secureclock/Timestamp.aidl
+new file mode 100644
+index 0000000..c61ec97
+--- /dev/null
++++ b/gatekeeperd/hal/android/hardware/security/secureclock/Timestamp.aidl
+@@ -0,0 +1,21 @@
++/*
++ * Copyright 2020 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.security.secureclock;
++
++parcelable Timestamp {
++  long milliSeconds;
++}
+diff --git a/init/property_service.cpp b/init/property_service.cpp
+index 42dd5af..30ca7d2 100644
+--- a/init/property_service.cpp
++++ b/init/property_service.cpp
+@@ -54,6 +54,7 @@
+ #include <android-base/properties.h>
+ #include <android-base/stringprintf.h>
+ #include <android-base/strings.h>
++#include <fstab/fstab.h>
+ #include <property_info_parser/property_info_parser.h>
+ #include <property_info_serializer/property_info_serializer.h>
+ #include <selinux/android.h>
+@@ -1082,6 +1083,11 @@ void PropertyInit() {
+     // properties set in DT always have priority over the command-line ones.
+     ProcessKernelDt();
+     ProcessKernelCmdline();
++    for (const auto& [key, value] : android::fs_mgr::ReadBootconfig()) {
++        if (StartsWith(key, "androidboot.")) {
++            InitPropertySet("ro.boot." + key.substr(12), value);
++        }
++    }
+ 
+     // Propagate the kernel variables to internal variables
+     // used by init as well as the current required properties.
+diff --git a/init/reboot_utils.cpp b/init/reboot_utils.cpp
+index 76460a5..36c892b 100644
+--- a/init/reboot_utils.cpp
++++ b/init/reboot_utils.cpp
+@@ -27,6 +27,7 @@
+ #include <android-base/strings.h>
+ #include <backtrace/Backtrace.h>
+ #include <cutils/android_reboot.h>
++#include <fstab/fstab.h>
+ 
+ #include "capabilities.h"
+ #include "reboot_utils.h"
+@@ -48,7 +49,13 @@ void SetFatalRebootTarget() {
+     const char kRebootTargetString[] = "androidboot.init_fatal_reboot_target=";
+     auto start_pos = cmdline.find(kRebootTargetString);
+     if (start_pos == std::string::npos) {
+-        return;  // We already default to bootloader if no setting is provided.
++        for (const auto& [key, value] : android::fs_mgr::ReadBootconfig()) {
++            if (key == "androidboot.init_fatal_reboot_target" && !value.empty()) {
++                init_fatal_reboot_target = value;
++                break;
++            }
++        }
++        return;
+     }
+     start_pos += sizeof(kRebootTargetString) - 1;
+ 
+diff --git a/init/selinux.cpp b/init/selinux.cpp
+index 5a0255a..1335f62 100644
+--- a/init/selinux.cpp
++++ b/init/selinux.cpp
+@@ -526,6 +526,7 @@ void SelinuxRestoreContext() {
+     if constexpr (WORLD_WRITABLE_KMSG) {
+         selinux_android_restorecon("/dev/kmsg_debug", 0);
+     }
++    selinux_android_restorecon("/dev/loop-control", 0);
+     selinux_android_restorecon("/dev/null", 0);
+     selinux_android_restorecon("/dev/ptmx", 0);
+     selinux_android_restorecon("/dev/socket", 0);
+diff --git a/init/ueventd.cpp b/init/ueventd.cpp
+index 12aee62..402c8e6 100644
+--- a/init/ueventd.cpp
++++ b/init/ueventd.cpp
+@@ -289,6 +289,7 @@ int ueventd_main(int argc, char** argv) {
+     auto hardware = android::base::GetProperty("ro.hardware", "");
+ 
+     auto ueventd_configuration = ParseConfig({"/system/etc/ueventd.rc", "/vendor/ueventd.rc",
++                                              "/vendor/etc/ueventd.rc",
+                                               "/odm/ueventd.rc", "/ueventd." + hardware + ".rc"});
+ 
+     uevent_handlers.emplace_back(std::make_unique<DeviceHandler>(
+diff --git a/libprocessgroup/task_profiles.cpp b/libprocessgroup/task_profiles.cpp
+index a638fca..ac5e288 100644
+--- a/libprocessgroup/task_profiles.cpp
++++ b/libprocessgroup/task_profiles.cpp
+@@ -24,6 +24,7 @@
+ #include <android-base/file.h>
+ #include <android-base/logging.h>
+ #include <android-base/stringprintf.h>
++#include <android-base/strings.h>
+ #include <android-base/threads.h>
+ 
+ #include <cutils/android_filesystem_config.h>
+@@ -38,6 +39,7 @@
+ 
+ using android::base::GetThreadId;
+ using android::base::StringPrintf;
++using android::base::StringReplace;
+ using android::base::unique_fd;
+ using android::base::WriteStringToFile;
+ 
+@@ -137,6 +139,30 @@ bool SetAttributeAction::ExecuteForTask(int tid) const {
+     return true;
+ }
+ 
++bool WriteFileAction::WriteValueToFile(const std::string& path, uid_t uid, pid_t pid) const {
++    std::string value = StringReplace(value_, "<uid>", std::to_string(uid), true);
++    value = StringReplace(value, "<pid>", std::to_string(pid), true);
++    std::string filepath = StringReplace(path, "<uid>", std::to_string(uid), true);
++    filepath = StringReplace(filepath, "<pid>", std::to_string(pid), true);
++
++    if (!WriteStringToFile(value, filepath)) {
++        if (logfailures_ && access(filepath.c_str(), F_OK) == 0) {
++            PLOG(ERROR) << "Failed to write '" << value << "' to " << filepath;
++        }
++        return false;
++    }
++
++    return true;
++}
++
++bool WriteFileAction::ExecuteForProcess(uid_t uid, pid_t pid) const {
++    return WriteValueToFile(proc_path_.empty() ? task_path_ : proc_path_, uid, pid);
++}
++
++bool WriteFileAction::ExecuteForTask(int tid) const {
++    return WriteValueToFile(task_path_, getuid(), tid);
++}
++
+ bool SetCgroupAction::IsAppDependentPath(const std::string& path) {
+     return path.find("<uid>", 0) != std::string::npos || path.find("<pid>", 0) != std::string::npos;
+ }
+@@ -442,6 +468,18 @@ bool TaskProfiles::Load(const CgroupMap& cg_map, const std::string& file_name) {
+                 } else {
+                     LOG(WARNING) << "SetAttribute: unknown attribute: " << attr_name;
+                 }
++            } else if (action_name == "WriteFile") {
++                std::string file_path = params_val["FilePath"].asString();
++                std::string proc_file_path = params_val["ProcFilePath"].asString();
++                std::string file_value = params_val["Value"].asString();
++                bool logfailures = params_val["LogFailures"].asString() != "false";
++
++                if (!file_path.empty() && !file_value.empty()) {
++                    profile->Add(std::make_unique<WriteFileAction>(file_path, proc_file_path,
++                                                                   file_value, logfailures));
++                } else {
++                    LOG(WARNING) << "WriteFile: invalid parameters";
++                }
+             } else if (action_name == "SetClamps") {
+                 std::string boost_value = params_val["Boost"].asString();
+                 std::string clamp_value = params_val["Clamp"].asString();
+diff --git a/libprocessgroup/task_profiles.h b/libprocessgroup/task_profiles.h
+index 2983a09..08f5ef2 100644
+--- a/libprocessgroup/task_profiles.h
++++ b/libprocessgroup/task_profiles.h
+@@ -108,6 +108,25 @@ class SetAttributeAction : public ProfileAction {
+     std::string value_;
+ };
+ 
++// Write to file action
++class WriteFileAction : public ProfileAction {
++  public:
++    WriteFileAction(const std::string& task_path, const std::string& proc_path,
++                    const std::string& value, bool logfailures)
++        : task_path_(task_path), proc_path_(proc_path), value_(value), logfailures_(logfailures) {}
++
++    virtual bool ExecuteForProcess(uid_t uid, pid_t pid) const;
++    virtual bool ExecuteForTask(int tid) const;
++
++  private:
++    std::string task_path_;
++    std::string proc_path_;
++    std::string value_;
++    bool logfailures_;
++
++    bool WriteValueToFile(const std::string& path, uid_t uid, pid_t pid) const;
++};
++
+ // Set cgroup profile element
+ class SetCgroupAction : public ProfileAction {
+   public:
+diff --git a/libunwindstack/DwarfCfa.cpp b/libunwindstack/DwarfCfa.cpp
+index c128b9b..ae028ba 100644
+--- a/libunwindstack/DwarfCfa.cpp
++++ b/libunwindstack/DwarfCfa.cpp
+@@ -699,7 +699,7 @@ const DwarfCfaInfo::Info DwarfCfaInfo::kTable[64] = {
+     {"", 0, 0, {}, {}},  // 0x2a illegal cfa
+     {"", 0, 0, {}, {}},  // 0x2b illegal cfa
+     {"", 0, 0, {}, {}},  // 0x2c illegal cfa
+-    {"", 0, 0, {}, {}},  // 0x2d DW_CFA_GNU_window_save (Treat as illegal)
++    {"DW_CFA_AARCH64_negate_ra_state", 2, 0, {}, {}},  // 0x2d DW_CFA_AARCH64_negate_ra_state
+     {
+         "DW_CFA_GNU_args_size",  // 0x2e DW_CFA_GNU_args_size
+         2,
+diff --git a/libunwindstack/DwarfCfa.h b/libunwindstack/DwarfCfa.h
+index 569c17c..4e54ac7 100644
+--- a/libunwindstack/DwarfCfa.h
++++ b/libunwindstack/DwarfCfa.h
+@@ -221,8 +221,8 @@ class DwarfCfa {
+       nullptr,
+       // 0x2c illegal cfa
+       nullptr,
+-      // 0x2d DW_CFA_GNU_window_save (Treat this as illegal)
+-      nullptr,
++      // 0x2d DW_CFA_AARCH64_negate_ra_state
++      &DwarfCfa::cfa_nop,
+       // 0x2e DW_CFA_GNU_args_size
+       &DwarfCfa::cfa_nop,
+       // 0x2f DW_CFA_GNU_negative_offset_extended
+diff --git a/libunwindstack/RegsArm64.cpp b/libunwindstack/RegsArm64.cpp
+index 00b3367..23c2186 100644
+--- a/libunwindstack/RegsArm64.cpp
++++ b/libunwindstack/RegsArm64.cpp
+@@ -36,6 +36,8 @@ ArchEnum RegsArm64::Arch() {
+   return ARCH_ARM64;
+ }
+ 
++static constexpr uint64_t kPacMask = (1ULL << 39) - 1;
++
+ uint64_t RegsArm64::pc() {
+   return regs_[ARM64_REG_PC];
+ }
+@@ -45,7 +47,7 @@ uint64_t RegsArm64::sp() {
+ }
+ 
+ void RegsArm64::set_pc(uint64_t pc) {
+-  regs_[ARM64_REG_PC] = pc;
++  regs_[ARM64_REG_PC] = pc & kPacMask;
+ }
+ 
+ void RegsArm64::set_sp(uint64_t sp) {
+@@ -60,12 +62,12 @@ uint64_t RegsArm64::GetPcAdjustment(uint64_t rel_pc, Elf*) {
+ }
+ 
+ bool RegsArm64::SetPcFromReturnAddress(Memory*) {
+-  uint64_t lr = regs_[ARM64_REG_LR];
++  uint64_t lr = regs_[ARM64_REG_LR] & kPacMask;
+   if (regs_[ARM64_REG_PC] == lr) {
+     return false;
+   }
+ 
+-  regs_[ARM64_REG_PC] = lr;
++  regs_[ARM64_REG_PC] = lr & kPacMask;
+   return true;
+ }
+ 
+diff --git a/libutils/Android.bp b/libutils/Android.bp
+index 85f4280..ece28ec 100644
+--- a/libutils/Android.bp
++++ b/libutils/Android.bp
+@@ -137,6 +137,7 @@ cc_library {
+         "Printer.cpp",
+         "PropertyMap.cpp",
+         "RefBase.cpp",
++        "ShibaCompat.cpp",
+         "SharedBuffer.cpp",
+         "StopWatch.cpp",
+         "String8.cpp",
+diff --git a/libutils/ShibaCompat.cpp b/libutils/ShibaCompat.cpp
+new file mode 100644
+index 0000000..fbc2147
+--- /dev/null
++++ b/libutils/ShibaCompat.cpp
+@@ -0,0 +1,19 @@
++#include <utils/RefBase.h>
++#include <utils/String16.h>
++
++namespace android
++{
++extern "C" String16* _ZN7android8String16aSEOS0_(String16* self, String16* other)
++{
++    if (self != other)
++        self->setTo(*other);
++
++    return self;
++}
++
++extern "C" void _ZNK7android7RefBase22incStrongRequireStrongEPKv(const RefBase* self, const void* id)
++{
++    self->incStrong(id);
++}
++
++} // namespace android
+diff --git a/rootdir/ueventd.rc b/rootdir/ueventd.rc
+index 9c2cdf2..d470dac 100644
+--- a/rootdir/ueventd.rc
++++ b/rootdir/ueventd.rc
+@@ -5,6 +5,10 @@ subsystem graphics
+     devname uevent_devpath
+     dirname /dev/graphics
+ 
++subsystem dma_heap
++    devname uevent_devpath
++    dirname /dev/dma_heap
++
+ subsystem drm
+     devname uevent_devpath
+     dirname /dev/dri
+@@ -48,6 +52,8 @@ subsystem sound
+ /dev/uinput               0660   uhid       uhid
+ /dev/rtc0                 0640   system     system
+ /dev/tty0                 0660   root       system
++/dev/dma_heap/system           0444   system     graphics
++/dev/dma_heap/system-uncached  0444   system     graphics
+ /dev/graphics/*           0660   root       graphics
+ /dev/input/*              0660   root       input
+ /dev/v4l-touch*           0660   root       input

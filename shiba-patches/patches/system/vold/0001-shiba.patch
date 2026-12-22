@@ -1,0 +1,318 @@
+diff --git a/Android.bp b/Android.bp
+index 16082c7..9425035 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -132,6 +132,8 @@ cc_library_static {
+         "Process.cpp",
+         "ScryptParameters.cpp",
+         "Utils.cpp",
++        "VendorVoldAidl.cpp",
++        "VendorVoldNativeService.cpp",
+         "VoldNativeService.cpp",
+         "VoldNativeServiceValidation.cpp",
+         "VoldUtil.cpp",
+@@ -173,6 +175,8 @@ cc_library_static {
+         "com.android.sysprop.apex",
+         "libc++fs"
+     ],
++    generated_headers: ["vold_vendor_aidl"],
++    export_generated_headers: ["vold_vendor_aidl"],
+ }
+ 
+ cc_binary {
+@@ -197,6 +201,7 @@ cc_binary {
+         "vold.rc",
+         "wait_for_keymaster.rc",
+     ],
++    vintf_fragments: ["android.system.vold-service.xml"],
+ 
+     required: [
+         "mke2fs",
+@@ -288,3 +293,29 @@ filegroup {
+     ],
+     path: "binder",
+ }
++
++genrule {
++    name: "vold_vendor_aidl",
++    tools: ["aidl"],
++    srcs: [
++        "binder/android/system/vold/CheckpointingState.aidl",
++        "binder/android/system/vold/IVold.aidl",
++        "binder/android/system/vold/IVoldCheckpointListener.aidl",
++    ],
++    cmd: "for f in $(in); do $(location aidl) --lang=cpp --structured --stability=vintf " +
++        "-Isystem/vold/binder -o $(genDir) -h $(genDir) $$f || exit 1; done",
++    out: [
++        "android/system/vold/BnCheckpointingState.h",
++        "android/system/vold/BnVoldCheckpointListener.h",
++        "android/system/vold/BnVold.h",
++        "android/system/vold/BpCheckpointingState.h",
++        "android/system/vold/BpVoldCheckpointListener.h",
++        "android/system/vold/BpVold.h",
++        "android/system/vold/CheckpointingState.cpp",
++        "android/system/vold/CheckpointingState.h",
++        "android/system/vold/IVoldCheckpointListener.cpp",
++        "android/system/vold/IVoldCheckpointListener.h",
++        "android/system/vold/IVold.cpp",
++        "android/system/vold/IVold.h",
++    ],
++}
+diff --git a/Checkpoint.cpp b/Checkpoint.cpp
+index 61035e5..92b23d3 100644
+--- a/Checkpoint.cpp
++++ b/Checkpoint.cpp
+@@ -150,6 +150,13 @@ volatile bool needsCheckpointWasCalled = false;
+ // Protects isCheckpointing, needsCheckpointWasCalled and code that makes decisions based on status
+ // of isCheckpointing
+ std::mutex isCheckpointingLock;
++
++std::vector<android::sp<android::system::vold::IVoldCheckpointListener>> checkpointListeners;
++
++void notifyCheckpointListeners() {
++    for (const auto& listener : checkpointListeners) listener->onCheckpointingComplete();
++    checkpointListeners.clear();
++}
+ }
+ 
+ Status cp_commitChanges() {
+@@ -207,6 +214,7 @@ Status cp_commitChanges() {
+     SetProperty("vold.checkpoint_committed", "1");
+     LOG(INFO) << "Checkpoint has been committed.";
+     isCheckpointing = false;
++    notifyCheckpointListeners();
+     if (!android::base::RemoveFileIfExists(kMetadataCPFile, &err_str))
+         return error(err_str.c_str());
+ 
+@@ -286,11 +294,11 @@ bool cp_needsCheckpoint() {
+         return true;
+     }
+     ret = android::base::ReadFileToString(kMetadataCPFile, &content);
+-    if (ret) {
+-        ret = content != "0";
+-        isCheckpointing = ret;
+-        return ret;
++    if (ret && content != "0") {
++        isCheckpointing = true;
++        return true;
+     }
++    notifyCheckpointListeners();
+     return false;
+ }
+ 
+@@ -298,6 +306,13 @@ bool cp_isCheckpointing() {
+     return isCheckpointing;
+ }
+ 
++bool cp_registerCheckpointListener(android::sp<android::system::vold::IVoldCheckpointListener> listener) {
++    std::lock_guard<std::mutex> lock(isCheckpointingLock);
++    if (needsCheckpointWasCalled && !isCheckpointing) return false;
++    checkpointListeners.push_back(listener);
++    return true;
++}
++
+ namespace {
+ const std::string kSleepTimeProp = "ro.sys.cp_msleeptime";
+ const uint32_t msleeptime_default = 1000;  // 1 s
+diff --git a/Checkpoint.h b/Checkpoint.h
+index 6f3acac..7776c3b 100644
+--- a/Checkpoint.h
++++ b/Checkpoint.h
+@@ -17,6 +17,7 @@
+ #ifndef _CHECKPOINT_H
+ #define _CHECKPOINT_H
+ 
++#include <android/system/vold/IVoldCheckpointListener.h>
+ #include <binder/Status.h>
+ #include <string>
+ 
+@@ -41,6 +42,8 @@ bool cp_needsCheckpoint();
+ 
+ bool cp_isCheckpointing();
+ 
++bool cp_registerCheckpointListener(android::sp<android::system::vold::IVoldCheckpointListener> listener);
++
+ android::binder::Status cp_prepareCheckpoint();
+ 
+ android::binder::Status cp_restoreCheckpoint(const std::string& mountPoint, int count = 0);
+diff --git a/KeyUtil.cpp b/KeyUtil.cpp
+index dafe4da..75674fd 100644
+--- a/KeyUtil.cpp
++++ b/KeyUtil.cpp
+@@ -414,7 +414,9 @@ bool retrieveOrGenerateKey(const std::string& key_path, const std::string& tmp_p
+             return false;
+         }
+         LOG(INFO) << "Creating new key in " << key_path;
++        LOG(INFO) << "Generating storage key";
+         if (!generateStorageKey(gen, key)) return false;
++        LOG(INFO) << "Storage key generated";
+         if (!storeKeyAtomically(key_path, tmp_path, key_authentication, *key)) return false;
+     }
+     return true;
+diff --git a/Keymaster.cpp b/Keymaster.cpp
+index edba836..4c6a8cc 100644
+--- a/Keymaster.cpp
++++ b/Keymaster.cpp
+@@ -126,7 +126,9 @@ bool Keymaster::generateKey(const km::AuthorizationSet& inParams, std::string* k
+         if (key) key->assign(reinterpret_cast<const char*>(&keyBlob[0]), keyBlob.size());
+     };
+ 
++    LOG(INFO) << "Calling Keymaster generateKey";
+     auto error = mDevice->generateKey(inParams.hidl_data(), hidlCb);
++    LOG(INFO) << "Keymaster generateKey returned";
+     if (!error.isOk()) {
+         LOG(ERROR) << "generate_key failed: " << error.description();
+         return false;
+diff --git a/MetadataCrypt.cpp b/MetadataCrypt.cpp
+index 1920073..e95732b 100644
+--- a/MetadataCrypt.cpp
++++ b/MetadataCrypt.cpp
+@@ -314,7 +314,9 @@ bool fscrypt_mount_metadata_encrypted(const std::string& blk_device, const std::
+ 
+     auto gen = needs_encrypt ? makeGen(options) : neverGen();
+     KeyBuffer key;
++    LOG(INFO) << "Reading metadata key";
+     if (!read_key(data_rec->metadata_key_dir, gen, &key)) return false;
++    LOG(INFO) << "Metadata key ready";
+ 
+     std::string crypto_blkdev;
+     uint64_t nr_sec;
+diff --git a/VendorVoldAidl.cpp b/VendorVoldAidl.cpp
+new file mode 100644
+index 0000000..5f93cca
+--- /dev/null
++++ b/VendorVoldAidl.cpp
+@@ -0,0 +1,2 @@
++#include <android/system/vold/IVold.cpp>
++#include <android/system/vold/IVoldCheckpointListener.cpp>
+diff --git a/VendorVoldNativeService.cpp b/VendorVoldNativeService.cpp
+new file mode 100644
+index 0000000..0a604ee
+--- /dev/null
++++ b/VendorVoldNativeService.cpp
+@@ -0,0 +1,24 @@
++#include "VendorVoldNativeService.h"
++
++#include <binder/IServiceManager.h>
++
++#include "Checkpoint.h"
++
++using android::system::vold::CheckpointingState;
++
++namespace android::vold
++{
++
++status_t VendorVoldNativeService::start()
++{
++    return defaultServiceManager()->addService(String16("android.system.vold.IVold/default"), new VendorVoldNativeService());
++}
++
++binder::Status VendorVoldNativeService::registerCheckpointListener(const sp<android::system::vold::IVoldCheckpointListener>& listener,
++                                                                   CheckpointingState* _aidl_return)
++{
++    *_aidl_return = cp_registerCheckpointListener(listener) ? CheckpointingState::POSSIBLE_CHECKPOINTING : CheckpointingState::CHECKPOINTING_COMPLETE;
++    return binder::Status::ok();
++}
++
++}
+diff --git a/VendorVoldNativeService.h b/VendorVoldNativeService.h
+new file mode 100644
+index 0000000..477ee0d
+--- /dev/null
++++ b/VendorVoldNativeService.h
+@@ -0,0 +1,17 @@
++#pragma once
++
++#include <android/system/vold/BnVold.h>
++
++namespace android::vold
++{
++
++class VendorVoldNativeService : public android::system::vold::BnVold
++{
++  public:
++    static status_t start();
++
++    binder::Status registerCheckpointListener(const sp<android::system::vold::IVoldCheckpointListener>& listener,
++                                              android::system::vold::CheckpointingState* _aidl_return) final;
++};
++
++}
+diff --git a/android.system.vold-service.xml b/android.system.vold-service.xml
+new file mode 100644
+index 0000000..bc995c2
+--- /dev/null
++++ b/android.system.vold-service.xml
+@@ -0,0 +1,9 @@
++<manifest version="1.0" type="framework">
++    <hal format="aidl">
++        <name>android.system.vold</name>
++        <interface>
++            <name>IVold</name>
++            <instance>default</instance>
++        </interface>
++    </hal>
++</manifest>
+diff --git a/binder/android/system/vold/CheckpointingState.aidl b/binder/android/system/vold/CheckpointingState.aidl
+new file mode 100644
+index 0000000..2de0ce5
+--- /dev/null
++++ b/binder/android/system/vold/CheckpointingState.aidl
+@@ -0,0 +1,7 @@
++package android.system.vold;
++
++@VintfStability
++enum CheckpointingState {
++    POSSIBLE_CHECKPOINTING,
++    CHECKPOINTING_COMPLETE,
++}
+diff --git a/binder/android/system/vold/IVold.aidl b/binder/android/system/vold/IVold.aidl
+new file mode 100644
+index 0000000..0204cd2
+--- /dev/null
++++ b/binder/android/system/vold/IVold.aidl
+@@ -0,0 +1,9 @@
++package android.system.vold;
++
++import android.system.vold.CheckpointingState;
++import android.system.vold.IVoldCheckpointListener;
++
++@VintfStability
++interface IVold {
++    CheckpointingState registerCheckpointListener(IVoldCheckpointListener listener);
++}
+diff --git a/binder/android/system/vold/IVoldCheckpointListener.aidl b/binder/android/system/vold/IVoldCheckpointListener.aidl
+new file mode 100644
+index 0000000..497296a
+--- /dev/null
++++ b/binder/android/system/vold/IVoldCheckpointListener.aidl
+@@ -0,0 +1,6 @@
++package android.system.vold;
++
++@VintfStability
++interface IVoldCheckpointListener {
++    oneway void onCheckpointingComplete();
++}
+diff --git a/main.cpp b/main.cpp
+index 2ddb958..08f5e06 100644
+--- a/main.cpp
++++ b/main.cpp
+@@ -17,6 +17,7 @@
+ #define ATRACE_TAG ATRACE_TAG_PACKAGE_MANAGER
+ 
+ #include "NetlinkManager.h"
++#include "VendorVoldNativeService.h"
+ #include "VoldNativeService.h"
+ #include "VoldUtil.h"
+ #include "VolumeManager.h"
+@@ -121,6 +122,10 @@ int main(int argc, char** argv) {
+ 
+     LOG(DEBUG) << "VoldNativeService::start() completed OK";
+ 
++    if (android::vold::VendorVoldNativeService::start() != android::OK) {
++        LOG(ERROR) << "Unable to start VendorVoldNativeService";
++    }
++
+     ATRACE_BEGIN("NetlinkManager::start");
+     if (nm->start()) {
+         PLOG(ERROR) << "Unable to start NetlinkManager";

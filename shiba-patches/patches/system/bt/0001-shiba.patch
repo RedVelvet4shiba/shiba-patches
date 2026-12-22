@@ -1,0 +1,13 @@
+diff --git a/audio_bluetooth_hw/Android.bp b/audio_bluetooth_hw/Android.bp
+index de1effd..616e16c 100644
+--- a/audio_bluetooth_hw/Android.bp
++++ b/audio_bluetooth_hw/Android.bp
+@@ -3,7 +3,7 @@
+ cc_library_shared {
+     name: "audio.bluetooth.default",
+     relative_install_path: "hw",
+-    proprietary: true,
++    vendor_available: true,
+     srcs: [
+         "audio_bluetooth_hw.cc",
+         "stream_apis.cc",
