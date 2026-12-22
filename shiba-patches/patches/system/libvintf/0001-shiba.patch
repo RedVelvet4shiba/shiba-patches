@@ -14,6 +14,22 @@ index 9118773..7400f51 100644
      auto existingHals = mHals.equal_range(hal.name);
      std::set<size_t> existingMajorVersions;
      for (auto it = existingHals.first; it != existingHals.second; ++it) {
+diff --git a/KernelInfo.cpp b/KernelInfo.cpp
+index 98dc6c3..08907bd 100644
+--- a/KernelInfo.cpp
++++ b/KernelInfo.cpp
+@@ -139,6 +139,11 @@ std::vector<const MatrixKernel*> KernelInfo::getMatchedKernelRequirements(
+     if (kernelLevel == Level::UNSPECIFIED) {
+         auto [matrixKernelLevel, matrixKernels] = *kernelsForLevel.begin();
+ 
++        // Newer vendors without a kernel FCM version run *-r and above kernels.
++        if (matrixKernelLevel != Level::UNSPECIFIED && matrixKernelLevel > Level::R) {
++            return getMatchedKernelVersionAndConfigs(matrixKernels, error);
++        }
++
+         // Do not allow *-r and above kernels.
+         if (matrixKernelLevel != Level::UNSPECIFIED && matrixKernelLevel >= Level::R) {
+             if (error) {
 diff --git a/VintfObject.cpp b/VintfObject.cpp
 index 13e2f5c..dcefc06 100644
 --- a/VintfObject.cpp
