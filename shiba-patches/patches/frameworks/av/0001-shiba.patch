@@ -163,6 +163,46 @@ index 5985ef0..4ac2fc0 100644
          void* rawInterface = nullptr;
          if (hasHalService(package, *version, interface)
                  && createHalService(*version, interface, &rawInterface)) {
+diff --git a/media/libeffects/config/include/media/EffectsConfig.h b/media/libeffects/config/include/media/EffectsConfig.h
+index 57d4dd7..2b7919b 100644
+--- a/media/libeffects/config/include/media/EffectsConfig.h
++++ b/media/libeffects/config/include/media/EffectsConfig.h
+@@ -38,9 +38,9 @@ constexpr const char* DEFAULT_NAME = "audio_effects.xml";
+ /** Directories where the effect libraries will be search for. */
+ constexpr const char* LD_EFFECT_LIBRARY_PATH[] =
+ #ifdef __LP64__
+-        {"/odm/lib64/soundfx", "/vendor/lib64/soundfx", "/system/lib64/soundfx"};
++        {"/system/lib64/soundfx", "/odm/lib64/soundfx", "/vendor/lib64/soundfx"};
+ #else
+-        {"/odm/lib/soundfx", "/vendor/lib/soundfx", "/system/lib/soundfx"};
++        {"/system/lib/soundfx", "/odm/lib/soundfx", "/vendor/lib/soundfx"};
+ #endif
+ 
+ struct Library {
+diff --git a/media/libeffects/downmix/Android.bp b/media/libeffects/downmix/Android.bp
+index 2a2f36e..cb4bc48 100644
+--- a/media/libeffects/downmix/Android.bp
++++ b/media/libeffects/downmix/Android.bp
+@@ -2,7 +2,6 @@
+ cc_library_shared {
+     name: "libdownmix",
+ 
+-    vendor: true,
+     srcs: ["EffectDownmix.c"],
+ 
+     shared_libs: [
+diff --git a/media/libeffects/dynamicsproc/Android.bp b/media/libeffects/dynamicsproc/Android.bp
+index eafc483..af6f81d 100644
+--- a/media/libeffects/dynamicsproc/Android.bp
++++ b/media/libeffects/dynamicsproc/Android.bp
+@@ -16,7 +16,6 @@
+ cc_library_shared {
+     name: "libdynproc",
+ 
+-    vendor: true,
+ 
+     srcs: [
+         "EffectDynamicsProcessing.cpp",
 diff --git a/media/libeffects/factory/Android.bp b/media/libeffects/factory/Android.bp
 index ddbfdd8..bba6fe7 100644
 --- a/media/libeffects/factory/Android.bp
@@ -175,6 +215,87 @@ index ddbfdd8..bba6fe7 100644
      srcs: [
           "EffectsFactory.c",
           "EffectsConfigLoader.c",
+diff --git a/media/libeffects/factory/EffectsConfigLoader.c b/media/libeffects/factory/EffectsConfigLoader.c
+index fcef36f..597ab95 100644
+--- a/media/libeffects/factory/EffectsConfigLoader.c
++++ b/media/libeffects/factory/EffectsConfigLoader.c
+@@ -94,10 +94,10 @@ int loadLibraries(cnode *root)
+ #ifdef __LP64__
+ // audio_effects.conf always specifies 32 bit lib path: convert to 64 bit path if needed
+ static const char *kLibraryPathRoot[] =
+-        {"/odm/lib64/soundfx", "/vendor/lib64/soundfx", "/system/lib64/soundfx"};
++        {"/system/lib64/soundfx", "/odm/lib64/soundfx", "/vendor/lib64/soundfx"};
+ #else
+ static const char *kLibraryPathRoot[] =
+-        {"/odm/lib/soundfx", "/vendor/lib/soundfx", "/system/lib/soundfx"};
++        {"/system/lib/soundfx", "/odm/lib/soundfx", "/vendor/lib/soundfx"};
+ #endif
+ 
+ static const int kLibraryPathRootSize =
+diff --git a/media/libeffects/loudness/Android.bp b/media/libeffects/loudness/Android.bp
+index 5a13af6..e7093b7 100644
+--- a/media/libeffects/loudness/Android.bp
++++ b/media/libeffects/loudness/Android.bp
+@@ -2,7 +2,6 @@
+ cc_library_shared {
+     name: "libldnhncr",
+ 
+-    vendor: true,
+     srcs: [
+         "EffectLoudnessEnhancer.cpp",
+         "dsp/core/dynamic_range_compression.cpp",
+diff --git a/media/libeffects/lvm/lib/Android.bp b/media/libeffects/lvm/lib/Android.bp
+index 1f2a5e1..d72bd0b 100644
+--- a/media/libeffects/lvm/lib/Android.bp
++++ b/media/libeffects/lvm/lib/Android.bp
+@@ -8,7 +8,6 @@ cc_library_static {
+         },
+     },
+ 
+-    vendor: true,
+     srcs: [
+         "StereoWidening/src/LVCS_BypassMix.cpp",
+         "StereoWidening/src/LVCS_Control.cpp",
+@@ -155,7 +154,6 @@ cc_library_static {
+         },
+     },
+ 
+-    vendor: true,
+     srcs: [
+         "Reverb/src/LVREV_ApplyNewSettings.cpp",
+         "Reverb/src/LVREV_ClearAudioBuffers.cpp",
+diff --git a/media/libeffects/lvm/wrapper/Android.bp b/media/libeffects/lvm/wrapper/Android.bp
+index afc4220..f3b79e6 100644
+--- a/media/libeffects/lvm/wrapper/Android.bp
++++ b/media/libeffects/lvm/wrapper/Android.bp
+@@ -8,7 +8,6 @@ cc_library_shared {
+         },
+     },
+ 
+-    vendor: true,
+     srcs: ["Bundle/EffectBundle.cpp"],
+ 
+     cppflags: [
+@@ -48,7 +47,6 @@ cc_library_shared {
+         },
+     },
+ 
+-    vendor: true,
+     srcs: ["Reverb/EffectReverb.cpp"],
+ 
+     cppflags: [
+diff --git a/media/libeffects/visualizer/Android.mk b/media/libeffects/visualizer/Android.mk
+index 35e2f3d..62669fb 100644
+--- a/media/libeffects/visualizer/Android.mk
++++ b/media/libeffects/visualizer/Android.mk
+@@ -3,7 +3,6 @@ LOCAL_PATH:= $(call my-dir)
+ # Visualizer library
+ include $(CLEAR_VARS)
+ 
+-LOCAL_VENDOR_MODULE := true
+ LOCAL_SRC_FILES:= \
+ 	EffectVisualizer.cpp
+ 
 diff --git a/media/libstagefright/OmxInfoBuilder.cpp b/media/libstagefright/OmxInfoBuilder.cpp
 index 79ffdeb..41d3579 100644
 --- a/media/libstagefright/OmxInfoBuilder.cpp
